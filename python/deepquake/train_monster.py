@@ -79,6 +79,117 @@ def map_list(config: dict) -> list[str]:
     return list(maps)
 
 
+TASK_KEYS = (
+    "name",
+    "weight",
+    "placement",
+    "min_distance",
+    "max_distance",
+    "timeout_steps",
+    "opponents",
+    "start_health",
+    "armed",
+    "classes",
+)
+HEARING_KEYS = (
+    "on_probability",
+    "range_min",
+    "range_max",
+    "player_noises_probability",
+    "run_chances",
+)
+
+
+def stage_tasks(config: dict) -> list[monster_env.TaskSpec] | None:
+    """A config's ``[[tasks]]`` entries as TaskSpec objects; None when it
+    lists none (stage 0's single episode shape)."""
+    entries = config.get("tasks")
+    if not entries:
+        return None
+    tasks = []
+    for entry in entries:
+        name = entry.get("name", "?")
+        unknown = [key for key in entry if key not in TASK_KEYS]
+        if unknown:
+            raise ValueError(f"task {name}: unknown keys {unknown}; known: {', '.join(TASK_KEYS)}")
+        spec = dict(entry)
+        for key in ("opponents", "start_health", "classes"):
+            if key in spec:
+                spec[key] = tuple(spec[key])
+        try:
+            tasks.append(monster_env.TaskSpec(**spec))
+        except TypeError as exc:
+            raise ValueError(f"task {name}: {exc}") from exc
+    return tasks
+
+
+def stage_hearing(config: dict) -> monster_env.HearingSampling | None:
+    """A config's ``[hearing]`` table as a HearingSampling; None when absent."""
+    entry = config.get("hearing")
+    if not entry:
+        return None
+    unknown = [key for key in entry if key not in HEARING_KEYS]
+    if unknown:
+        raise ValueError(f"hearing: unknown keys {unknown}; known: {', '.join(HEARING_KEYS)}")
+    try:
+        return monster_env.HearingSampling(
+            on_probability=float(entry["on_probability"]),
+            range_min=float(entry["range_min"]),
+            range_max=float(entry["range_max"]),
+            player_noises_probability=float(entry["player_noises_probability"]),
+            run_chances=tuple(float(v) for v in entry.get("run_chances", (0.0, 1.0))),
+        )
+    except KeyError as exc:
+        raise ValueError(f"hearing: missing {exc.args[0]}") from exc
+
+
+def stage_reward_terms(config: dict) -> dict[str, float]:
+    """A config's ``[reward_terms]`` table, coefficients as floats."""
+    terms = config.get("reward_terms") or {}
+    unknown = [term for term in terms if term not in monster_env.STAGED_TERMS]
+    if unknown:
+        raise ValueError(
+            f"unknown staged reward terms {unknown}; known: {monster_env.STAGED_TERMS}"
+        )
+    return {str(term): float(value) for term, value in terms.items()}
+
+
+def staged_env_kwargs(config: dict) -> dict:
+    """The stage's episode-shape arguments for MonsterEnv, validated here so
+    a bad config fails before any worker starts."""
+    tasks = stage_tasks(config)
+    hearing = stage_hearing(config)
+    deaf = bool(config.get("deaf", False))
+    if deaf and hearing is not None:
+        raise ValueError("deaf = true and [hearing] are opposites: pick one")
+    return {
+        "tasks": tasks,
+        "hearing": hearing,
+        "deaf": deaf,
+        "reward_terms": stage_reward_terms(config),
+        "gamma": float(config.get("gamma", 0.99)),
+        "approach_min_health": float(config.get("approach_min_health", 0.0)),
+    }
+
+
+def validate_stage(config: dict) -> tuple[int, dict]:
+    """A config's stage and its staged-episode arguments, checked before any
+    worker starts: the spec's stages so far, the staged reward's terms, and,
+    from stage 1, the tasks a run trains on."""
+    stage = int(config.get("stage", 0))
+    if stage not in (0, 1):
+        raise ValueError(f"stage must be 0 or 1 (the spec's stages so far), got {stage}")
+    staged = staged_env_kwargs(config)
+    if staged["reward_terms"] and config.get("reward", "sparse") != "staged":
+        raise ValueError('reward_terms only apply to reward = "staged"')
+    if stage >= 1:
+        if config.get("reward", "sparse") != "staged":
+            raise ValueError('stage >= 1 trains on the staged reward: set reward = "staged"')
+        if not staged["tasks"]:
+            raise ValueError("stage >= 1 trains on tasks: list at least one [[tasks]] table")
+    return stage, staged
+
+
 def monster_list(config: dict) -> list[str]:
     """The monster classes a run trains, in type order (#48).
 
@@ -157,12 +268,20 @@ def build_model(config: dict, ppo_config: ppo.PPOConfig, device) -> ppo.ActorCri
 
 def make_env(config: dict, seed: int, index: int) -> monster_env.MonsterEnv:
     """Runs inside a worker process: start its simulator and build the environment."""
-    from . import sim
+    from . import nav, sim
 
     sim.init()
     maps = map_list(config)
     opponents = opponent_list(config)
     styles = [tuple(entry["style"]) for entry in config.get("styles", [])] or None
+    reward = config.get("reward", "sparse")
+    # The staged reward's approach term walks the map's graph; the graph is
+    # a property of the map, so it is explored once and cached for every
+    # worker (the same cache the nav trainer and the fight check use).
+    points = path_distance = None
+    if reward == "staged":
+        graph = nav.NavEnv(maps[index % len(maps)], seed=seed)
+        points, path_distance = graph.points, graph.path_distance
     return monster_env.MonsterEnv(
         maps[index % len(maps)],
         seed=seed * 1000 + index,
@@ -171,10 +290,13 @@ def make_env(config: dict, seed: int, index: int) -> monster_env.MonsterEnv:
         timeout_steps=int(config.get("timeout_steps", 600)),
         min_distance=float(config.get("min_distance", 200.0)),
         max_distance=float(config.get("max_distance", 600.0)),
-        reward=config.get("reward", "sparse"),
+        reward=reward,
         skills=tuple(int(s) for s in config.get("skills", [2])),
         styles=styles if styles is not None else monster_env.DEFAULT_STYLE,
         brain="policy",
+        points=points,
+        path_distance=path_distance,
+        **staged_env_kwargs(config),
     )
 
 
@@ -195,6 +317,7 @@ def train(config: dict, *, resume: bool = False, max_updates: int | None = None)
         overlap = set(maps) & set(config["held_out"])
         if overlap:
             raise ValueError(f"training maps and held-out maps overlap: {sorted(overlap)}")
+    stage, staged = validate_stage(config)
 
     model = build_model(config, ppo_config, device)
     start_steps = 0
@@ -205,8 +328,9 @@ def train(config: dict, *, resume: bool = False, max_updates: int | None = None)
 
     print(
         f"device: {device}  envs: {config['envs']}  run: {run_dir}\n"
-        f"maps: {maps}  monsters: {monster_list(config)}  "
-        f"opponents: {opponents}  skills: {config.get('skills', [2])}",
+        f"stage: {stage}  maps: {maps}  monsters: {monster_list(config)}  "
+        f"opponents: {opponents}  skills: {config.get('skills', [2])}"
+        + (f"  tasks: {[t.name for t in staged['tasks']]}" if staged["tasks"] else ""),
         flush=True,
     )
     with ProcVecEnv(partial(make_env, config, config["seed"]), config["envs"]) as env:
@@ -270,6 +394,7 @@ def train(config: dict, *, resume: bool = False, max_updates: int | None = None)
                             "opponents": [(o.kind, o.checkpoint) for o in opponents],
                             "skills": list(config.get("skills", [2])),
                             "reward": config.get("reward", "sparse"),
+                            "stage": stage,
                         },
                     )
                 if last:

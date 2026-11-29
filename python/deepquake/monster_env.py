@@ -25,9 +25,18 @@ Fresh map loads clear the hook nomination, so every episode re-nominates.
 Skill scales the engine's handicaps (reaction delay, aim error; #34) via
 ``load_map(skill=...)`` and is also an observation input (#33); both sides
 of a task always agree on it. Reward is #32's sparse terminal (+1 the
-player dies, -1 the monster dies, 0 timeout); a player killed by any
-monster counts — the other stock monsters on a map are part of the task,
-for the trained and the stock brain alike.
+player dies, -1 the monster dies, 0 timeout), or the retrain spec's staged
+reward (``reward="staged"``, part 1-code): a per-decision sum of
+coefficient x term from the config's ``[reward_terms]`` — kill, death,
+damage dealt minus taken, approach measured on the walk graph, and the
+later stages' hidden-hurt, exposed-cooling and flanking terms. A player
+killed by any monster counts — the other stock monsters on a map are part
+of the task, for the trained and the stock brain alike.
+
+Training episodes are drawn from **tasks** (:class:`TaskSpec`): a run's
+config lists them with weights, and each episode picks one, then one of
+the task's opponents. Hearing settings are sampled per episode too
+(:class:`HearingSampling`), or pinned for probes (``deaf=True``).
 
 Observation (monster side, length :data:`monster_obs.MONSTER_OBS_DIM`): see
 :mod:`deepquake.monster`. Action (4 integers, :data:`MONSTER_ACTION_NVEC`):
@@ -45,6 +54,7 @@ QuakeC cooldown has expired.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -58,6 +68,13 @@ MONSTER_ACTION_NVEC = (3, 3, 7, 2)
 MONSTER_TURN_DEGREES = combat.TURN_DEGREES
 MONSTER_SPEED = nav.RUN_SPEED
 DEFAULT_STYLE = (0.5, 0.5, 0.5)
+#: The retrain spec's staged reward terms (part 1-code and the later
+#: stages' additions): a config's ``[reward_terms]`` names these with their
+#: coefficients. ``exposed_cooling`` counts only on tasks named ``cover``.
+STAGED_TERMS = ("kill", "death", "damage", "approach", "hidden_hurt", "exposed_cooling", "flank")
+#: The player opponents that fire on the camper's schedule (decision 12,
+#: then every 36-60) rather than at sight.
+SCHEDULED_FIRE_KINDS = ("camper", "noisy_shooter", "turret", "watcher")
 #: The player action that does nothing: no move, no turn, no jump, no fire.
 STILL_ACTION = np.array(
     [1, 1, combat.TURN_DEGREES.index(0.0), 0, 0, combat.PITCH_DEGREES.index(0.0)]
@@ -81,9 +98,24 @@ class PlayerOpponent:
     def build(self, seed: int) -> _Opponent:
         if self.kind == "trained" and not self.checkpoint:
             raise ValueError("a trained opponent needs a checkpoint path")
-        if self.kind not in ("random", "shooter", "trained", "still"):
+        if self.kind not in OPPONENT_KINDS:
             raise ValueError(f"unknown opponent kind {self.kind!r}")
         return _Opponent(self, seed)
+
+
+#: The opponent kinds a task may name. ``trained`` is built only through
+#: the constructor's own opponent (it needs a checkpoint path); the retrain
+#: spec's tasks never name it (AGENTS.md: wins against it are not evidence).
+OPPONENT_KINDS = (
+    "random",
+    "shooter",
+    "trained",
+    "still",
+    "camper",
+    "noisy_shooter",
+    "turret",
+    "watcher",
+)
 
 
 class _Opponent:
@@ -97,10 +129,25 @@ class _Opponent:
             from .eval_nav import TrainedPolicy  # torch: only in training/eval processes
 
             self._trained = TrainedPolicy(Path(spec.checkpoint), seed)
+        # The scheduled shooters (retrain spec part 1-code): fire once at
+        # decision 12, then every N decisions, N drawn per episode.
+        self._next_fire = 12
+        self._fire_interval = 48
 
     def reset(self) -> None:
         if self._trained is not None:
             self._trained.reset()
+        if self.spec.kind in ("camper", "noisy_shooter", "watcher"):
+            self._next_fire = 12
+            self._fire_interval = int(self.rng.integers(36, 61))
+
+    def _scheduled_fire(self, steps: int) -> bool:
+        """One shot at decision 12, then every N decisions; advances the
+        schedule whether or not the caller uses the shot."""
+        due = steps == self._next_fire
+        if due:
+            self._next_fire += self._fire_interval
+        return due
 
     def act(
         self,
@@ -119,8 +166,34 @@ class _Opponent:
             return STILL_ACTION
         if self.spec.kind == "random":
             return np.array([int(self.rng.integers(n)) for n in combat.ACTION_NVEC])
-        if self.spec.kind == "shooter":
-            return combat.shooter_policy(obs)
+        if self.spec.kind == "camper":
+            # Never moves or turns; fires on the schedule only. The fire is
+            # aimed at the floor: any channel-1 client sound is the noise the
+            # monster hunts, while the pellets stop in the ground, so no map
+            # monster takes a hit and wakes - a woken monster still attacks a
+            # notarget player, which poisons the episode (found in the #77
+            # bars smoke: an idle monster "killed" in 28% of hunt tasks).
+            action = STILL_ACTION.copy()
+            action[4] = int(self._scheduled_fire(steps))
+            action[5] = 0  # ten degrees down a decision, clamped at -45
+            return action
+        if self.spec.kind in ("shooter", "noisy_shooter"):
+            action = combat.shooter_policy(obs)
+            if self.spec.kind == "noisy_shooter" and not visible and self._scheduled_fire(steps):
+                action = action.copy()
+                action[4] = 1  # a shot into the dark, on the camper's schedule
+                action[5] = 0  # ... aimed at the floor like the camper's
+            return action
+        if self.spec.kind in ("turret", "watcher"):
+            if not visible:
+                # Holds its facing; the watcher fires once at decision 12
+                # even into the dark, aimed at the floor like the camper's.
+                fire = int(self.spec.kind == "watcher" and self._scheduled_fire(steps))
+                return np.array([1, 1, combat.TURN_DEGREES.index(0.0), 0, fire, 0])
+            action = combat.shooter_policy(obs)
+            # Turns and fires, never moves; the pitch stays level (index 1),
+            # so the aimed shots fly at the monster's height.
+            return np.array([1, 1, int(action[2]), 0, 1, 1])
         return self._trained(obs)
 
 
@@ -137,6 +210,69 @@ class _Held:
     forward: float
     side: float
     attack: bool
+
+
+@dataclass(frozen=True)
+class TaskSpec:
+    """One kind of training episode (RETRAIN_SPEC, "Machinery shared by
+    Stages 1-5"): a config's ``[tasks]`` entries are these.
+
+    ``start_health`` is ``[lo, hi]``: the monster's health is set to a
+    fraction of its own drawn uniformly from that range at episode start;
+    ``[1.0, 1.0]`` leaves it untouched. ``opponents`` names the player
+    kinds; one is drawn uniformly per episode. ``classes`` optionally
+    limits the classes the task may be drawn for.
+    """
+
+    name: str
+    weight: float = 1.0
+    placement: str = "hidden"
+    min_distance: float = 200.0
+    max_distance: float = 600.0
+    timeout_steps: int = 600
+    opponents: tuple[str, ...] = ("shooter",)
+    start_health: tuple[float, float] = (1.0, 1.0)
+    armed: bool = False
+    classes: tuple[str, ...] | None = None
+
+    def __post_init__(self):
+        if not self.name:
+            raise ValueError("a task needs a name")
+        if self.weight <= 0.0:
+            raise ValueError(f"{self.name}: weight must be above 0, got {self.weight!r}")
+        if self.placement not in ("hidden", "sight"):
+            raise ValueError(f"{self.name}: placement must be 'hidden' or 'sight'")
+        if not 0.0 < self.min_distance <= self.max_distance:
+            raise ValueError(
+                f"{self.name}: min_distance/max_distance must satisfy "
+                f"0 < min <= max, got {self.min_distance}/{self.max_distance}"
+            )
+        if self.timeout_steps <= 0:
+            raise ValueError(f"{self.name}: timeout_steps must be above 0")
+        if not self.opponents or any(
+            kind not in OPPONENT_KINDS or kind == "trained" for kind in self.opponents
+        ):
+            raise ValueError(
+                f"{self.name}: opponents must be non-empty task kinds "
+                f"without 'trained', got {self.opponents!r}"
+            )
+        lo, hi = self.start_health
+        if not 0.0 < lo <= hi <= 1.0:
+            raise ValueError(
+                f"{self.name}: start_health must be 0 < lo <= hi <= 1, got {self.start_health!r}"
+            )
+
+
+@dataclass(frozen=True)
+class HearingSampling:
+    """Per-episode hearing settings, drawn by ``MonsterEnv.reset`` (retrain
+    spec part 1-code, "Hearing settings sampled in training")."""
+
+    on_probability: float
+    range_min: float
+    range_max: float
+    player_noises_probability: float
+    run_chances: tuple[float, ...]
 
 
 class MonsterEnv:
@@ -159,11 +295,26 @@ class MonsterEnv:
         styles: Sequence[tuple[float, float, float]] = (DEFAULT_STYLE,),
         brain: str = "policy",
         points: np.ndarray | None = None,
+        path_distance: np.ndarray | None = None,
         placement: str = "hidden",
         others_passive: bool = False,
+        tasks: Sequence[TaskSpec] | None = None,
+        hearing: HearingSampling | None = None,
+        deaf: bool = False,
+        reward_terms: dict[str, float] | None = None,
+        gamma: float = 0.99,
+        approach_min_health: float = 0.0,
     ):
-        if reward not in combat.REWARDS:
-            raise ValueError(f"reward must be one of {combat.REWARDS}, got {reward!r}")
+        if reward not in combat.REWARDS + ("staged",):
+            raise ValueError(
+                f"reward must be one of {combat.REWARDS + ('staged',)}, got {reward!r}"
+            )
+        if reward == "staged" and reward_terms is not None:
+            unknown = [term for term in reward_terms if term not in STAGED_TERMS]
+            if unknown:
+                raise ValueError(f"unknown staged reward terms {unknown}; known: {STAGED_TERMS}")
+        if deaf and hearing is not None:
+            raise ValueError("deaf=True and hearing=... are opposites: pick one")
         if placement not in ("hidden", "sight"):
             raise ValueError(f"placement must be 'hidden' or 'sight', got {placement!r}")
         if brain not in ("policy", "stock"):
@@ -208,9 +359,43 @@ class MonsterEnv:
         # passive-navigation setup, which NavEnv's constructor performs.
         # Callers that make many environments for one map (evaluation)
         # pass ``points`` so the graph is built once, not per env.
-        self.points = (
-            nav.NavEnv(map_name, seed=seed).points if points is None else np.asarray(points)
+        if points is None:
+            built = nav.NavEnv(map_name, seed=seed)
+            self.points = built.points
+            self.path_distance = built.path_distance
+        else:
+            # Callers that pass points must pass the matching path_distance:
+            # the staged reward's approach term reads it (part 1-code).
+            if path_distance is None:
+                raise ValueError("points given without path_distance; pass both or neither")
+            self.points = np.asarray(points)
+            self.path_distance = np.asarray(path_distance)
+        self.hearing = hearing
+        self.deaf = deaf
+        self.reward_terms = dict(reward_terms or {})
+        self.gamma = float(gamma)
+        self.approach_min_health = float(approach_min_health)
+        # The episode's task: a default built from the constructor's own
+        # arguments when the caller named none, so the sight probe and the
+        # existing tests keep working unchanged.
+        self.tasks = (
+            tuple(tasks)
+            if tasks is not None
+            else (
+                TaskSpec(
+                    name="default",
+                    placement=placement,
+                    min_distance=min_distance,
+                    max_distance=max_distance,
+                    timeout_steps=timeout_steps,
+                    opponents=(self.opponent.spec.kind,),
+                ),
+            )
         )
+        self._task: TaskSpec = self.tasks[0]
+        self._opponent_pool: dict[str, _Opponent] = {}
+        self.placement = self._task.placement
+        self._phi: float | None = None
         self.observer = monster_obs.MonsterObserver(skill=self.skills[0], style=self.styles[0])
         self.skill = self.skills[0]
         self.steps = 0
@@ -290,20 +475,187 @@ class MonsterEnv:
         )
         height = np.abs(self.points[:, 2] - enemy.origin[2])
         candidates = np.flatnonzero(
-            (distances >= self.min_distance) & (distances <= self.max_distance) & (height < 48.0)
+            (distances >= self._task.min_distance)
+            & (distances <= self._task.max_distance)
+            & (height < 48.0)
+        )
+        if self.path_distance is not None and len(self.path_distance):
+            # Band the surviving candidates by walking distance on the graph,
+            # not by straight line. Monsters cannot open Quake's doors, and
+            # the graph carries no points behind the doors that start closed,
+            # so a walking-distance band is one the monster can actually
+            # walk: a straight-line band drew tasks in the next room, behind
+            # a door nothing on foot could ever open (the #77 smoke watched
+            # the hunt script slide against one for a whole minute).
+            monster_point = int(
+                np.argmin(np.linalg.norm(self.points - np.asarray(enemy.origin)[None, :], axis=1))
+            )
+            walk = self.path_distance[monster_point]
+            candidates = candidates[
+                (walk[candidates] >= self._task.min_distance)
+                & (walk[candidates] <= self._task.max_distance)
+            ]
+        # Lifts: the graph adds a point on every platform's top face, and a
+        # player standing there triggers the lift, which carries them into
+        # whatever is below; a player standing anywhere in the lift's travel
+        # column gets shoved off when it later descends - the #77 smoke
+        # watched a still player, accepted motionless on a ledge, ride a
+        # lift's path out of the map forty seconds in. The whole XZ footprint
+        # is rejected, whatever the height.
+        plats = [e for e in sim.entities() if e.classname == "plat"]
+
+        def _on_a_plat(index: int) -> bool:
+            point = self.points[int(index)]
+            for plat in plats:
+                if (
+                    plat.absmin[0] - 8 <= point[0] <= plat.absmax[0] + 8
+                    and plat.absmin[1] - 8 <= point[1] <= plat.absmax[1] + 8
+                ):
+                    return True
+            return False
+
+        # Movers, triggers and items: a player inside a door's touch box
+        # holds it cycling open and shut, which moves the map's sight lines
+        # mid-episode (the #77 smoke caught a door cycling nine thousand
+        # times); one inside a trap trigger gets shot by the level; and one
+        # beside an item picks it up - the Quad, armour and weapons all
+        # change what is being measured.
+        static = sim.entities()
+        # Doors get a wider margin than triggers: a rotating leaf sweeps an
+        # arc, and a player adjacent to it gets shoved.
+        boxes = []
+        for e in static:
+            kind = e.classname
+            margin = 48.0 if kind.startswith(("func_door", "door")) else 16.0
+            if kind.startswith(("trigger_", "func_door", "door", "func_button", "trap_")):
+                boxes.append((e.absmin, e.absmax, margin))
+        # Self-firing traps ("wait -1" spike shooters) need no trigger: they
+        # shoot along a fixed line for the whole episode, wounding the
+        # standing player and knocking doors open mid-episode (the #77
+        # smoke watched nail missiles pass 51 units from a start). Their
+        # beam's direction is not exposed, so starts near the shooter are
+        # rejected instead - the beam's first stretch is where the map's
+        # rooms put their targets.
+        traps = [
+            (float(e.origin[0]), float(e.origin[1]), float(e.origin[2]))
+            for e in static
+            if e.classname.startswith("trap_")
+        ]
+        items = [
+            (float(e.origin[0]), float(e.origin[1]), float(e.origin[2]))
+            for e in static
+            if e.classname.startswith(("item_", "weapon_", "artifact_"))
+        ]
+        # Map monsters near the start: the scheduled fire is aimed at the
+        # floor, but its spread still reaches a body standing within about
+        # fifty units of the player - and one damaged monster wakes whatever
+        # it likes (damage sets a monster's enemy without consulting
+        # notarget, and its sighting then cascades through the sight-entity
+        # shortcut, which has no notarget check either; the #77 smoke traced
+        # a pellet into a grunt 35 units away waking five more monsters).
+        # One hundred horizontal units is past where the pellets meet the
+        # floor.
+        monsters = [
+            (float(e.origin[0]), float(e.origin[1]), float(e.origin[2]))
+            for e in static
+            if e.classname.startswith("monster_") and e.index != self.monster_index
+        ]
+
+        def _boxed(index: int) -> bool:
+            point = self.points[int(index)]
+            for lo, hi, margin in boxes:
+                if (
+                    lo[0] - margin <= point[0] <= hi[0] + margin
+                    and lo[1] - margin <= point[1] <= hi[1] + margin
+                    and lo[2] - 8 <= point[2] <= hi[2] + 56
+                ):
+                    return True
+            for x, y, z in items:
+                if abs(point[0] - x) < 48 and abs(point[1] - y) < 48 and abs(point[2] - z) < 64:
+                    return True
+            for x, y, z in traps:
+                if abs(point[0] - x) < 600 and abs(point[1] - y) < 600 and abs(point[2] - z) < 192:
+                    return True
+            for x, y, z in monsters:
+                if abs(point[0] - x) < 100 and abs(point[1] - y) < 100 and abs(point[2] - z) < 80:
+                    return True
+            return False
+
+        candidates = np.array(
+            [i for i in candidates if not _on_a_plat(i) and not _boxed(i)], dtype=int
         )
         yaw = float(rng.uniform(0, 360))
+        # God during placement only: a candidate over lava must not burn
+        # (the burn would poison every later candidate - teleport does not
+        # heal), while the waterlevel check below still sees the liquid.
+        # God is toggled off before the episode runs.
+        sim.client_command("god")
+        try:
+            self._choose_start(candidates, enemy, rng, yaw)
+        finally:
+            sim.client_command("god")
+
+    def _choose_start(
+        self, candidates, enemy: sim.Entity, rng: np.random.Generator, yaw: float
+    ) -> None:
+        """Pick a candidate that stands dry, settled and sight-appropriate."""
         for start_index in rng.permutation(candidates)[:50] if len(candidates) else ():
             start = tuple(float(v) for v in self.points[int(start_index)])
             if not sim.teleport(start, yaw):
                 continue
-            sim.step(yaw=yaw, repeat=2)
+            # A teleported player may still be falling or sliding: settle
+            # before the checks, or a spot above lava reads dry at the ledge
+            # and burns a second later, and a player accepted mid-slide runs
+            # off its ledge and out of the map (both found in the #77 bars
+            # smoke).
+            for _ in range(24):
+                sim.step(yaw=yaw)
+                speed = float(np.linalg.norm(sim.player().velocity))
+                if sim.player().on_ground and speed < 10.0:
+                    break
+            speed = float(np.linalg.norm(sim.player().velocity))
+            if not sim.player().on_ground or speed >= 10.0 or sim.player().waterlevel > 0:
+                if not sim.player().on_ground:
+                    # Never settled: still falling, quite possibly into a
+                    # pool the dry check cannot see yet - a player accepted
+                    # in mid-air landed in the zigzag's slime during the
+                    # episode (#77 smoke).
+                    continue
+                # A liquid spot burns a standing player (the walk graph is
+                # built under god, so its points include lava and slime);
+                # the level would then fight by itself and poison the
+                # episode (an idle monster "killed" the standing player in a
+                # fifth of the hunt tasks there).
+                continue
             seen = combat.visible_from(
                 sim.player(), enemy, sim.ray_fan(nav.RAY_PITCHES, nav.RAY_YAWS, nav.RAY_DISTANCE)[0]
             )
             if self.placement == "sight" and not seen:
                 continue
             if self.placement == "hidden" and self.los_broken_required and seen:
+                continue
+            # The last check watches one second of fire. Self-firing traps
+            # shoot along fixed lines for the whole episode - the beams cross
+            # whole rooms and their shooters sit far away, so no proximity
+            # rule can reject them - but they fire every second, and a nail
+            # crossing near the start means the level will keep wounding the
+            # standing player and knocking doors open (the #77 smoke: the
+            # trap beams accounted for every wound and phantom kill left on
+            # e1m1's hunt rows).
+            in_beam = False
+            player_xy = np.array(sim.player().origin[:2])
+            for _ in range(60):
+                sim.step(yaw=yaw)
+                for entity in sim.entities():
+                    if entity.classname != "missile":
+                        continue
+                    reach = float(np.linalg.norm(np.array(entity.origin[:2]) - player_xy))
+                    if reach < 150.0:
+                        in_beam = True
+                        break
+                if in_beam:
+                    break
+            if in_beam:
                 continue
             self.player_yaw = yaw
             self.player_pitch = 0.0
@@ -327,6 +679,25 @@ class MonsterEnv:
         chosen = candidates[monster_choice % len(candidates)]
         self.monster_index = chosen.index
         self._place_player(chosen, np.random.default_rng(task_seed))
+        if self._task.armed:
+            # The player's loadout (RETRAIN_SPEC, TaskSpec.armed): all
+            # weapons and ammo, then the shotgun selected. Impulses travel
+            # in the player command (dqsim_action.impulse).
+            sim.step(impulse=9, repeat=2)
+            sim.step(impulse=2, repeat=2)
+        else:
+            lo, hi = self._task.start_health
+            if not (lo == 1.0 and hi == 1.0):
+                raise RuntimeError(
+                    "a start_health range other than [1.0, 1.0] needs the monster-health "
+                    "setter, which retrain spec part 2-code adds"
+                )
+            if self.opponent.spec.kind in SCHEDULED_FIRE_KINDS:
+                # The scheduled shot is the episode's noise, and the
+                # spawn's 25 shells run dry part-way through a 720-decision
+                # episode (heard for 194 of 720 decisions in the #77 smoke).
+                # Impulse 9 tops the ammo up without changing the weapon.
+                sim.step(impulse=9, repeat=2)
         self.steps = 0
         self._hook_obs = None
         self._held = None
@@ -338,6 +709,10 @@ class MonsterEnv:
             sim.set_policy_hook(self.monster_index, self._hook_policy)
         self._prev_player_health = sim.player().health
         self._prev_monster_health = max(self._monster_entity().health, 0.0)
+        self._start_health_value = max(self._monster_entity().health, 1e-6)
+        self._phi = self._potential(
+            tuple(self._monster_entity().origin), tuple(sim.player().origin)
+        )
         self._first_damage_dealt: int | None = None
         self._first_damage_taken: int | None = None
         if self.brain == "policy":
@@ -352,6 +727,52 @@ class MonsterEnv:
         self.opponent.reset()
         return self._monster_observation()
 
+    def _use_task(self, task: TaskSpec) -> None:
+        """Make ``task`` the episode's shape: its placement owns where the
+        player starts, as its distances, time limit and opponents do."""
+        self._task = task
+        self.placement = task.placement
+
+    def _draw_task(self) -> TaskSpec:
+        """One of the env's tasks, by weight, among those the drawn class may
+        play (a task's ``classes`` limits which bodies it fits)."""
+        allowed = [t for t in self.tasks if t.classes is None or self.monster in t.classes]
+        if not allowed:
+            allowed = list(self.tasks)  # nothing fits: any task is better than none
+        total = sum(t.weight for t in allowed)
+        pick = float(self.rng.random()) * total
+        for t in allowed:
+            pick -= t.weight
+            if pick <= 0.0:
+                return t
+        return allowed[-1]
+
+    def _apply_hearing(self) -> None:
+        """Set the process-global hearing for this episode: the env's sampled
+        spread in training, the skill table's defaults in probes, silence in
+        the deaf column (RETRAIN_SPEC part 1-code)."""
+        if self.deaf:
+            sim.set_hearing(enabled=False)
+        elif self.hearing is not None:
+            on = float(self.rng.random()) < self.hearing.on_probability
+            sim.set_hearing(
+                enabled=on,
+                range=float(self.rng.uniform(self.hearing.range_min, self.hearing.range_max)),
+                run_chance=float(
+                    self.hearing.run_chances[int(self.rng.integers(len(self.hearing.run_chances)))]
+                ),
+                player_noises=bool(self.rng.random() < self.hearing.player_noises_probability),
+            )
+        else:
+            sim.set_hearing()
+
+    def _opponent_for(self, kind: str) -> _Opponent:
+        """The episode's player opponent, one instance per kind so the
+        scheduled shooters keep their own generators across episodes."""
+        if kind not in self._opponent_pool:
+            self._opponent_pool[kind] = PlayerOpponent(kind).build(int(self.rng.integers(2**31)))
+        return self._opponent_pool[kind]
+
     def reset(self) -> np.ndarray:
         for _attempt in range(20):
             # The level is loaded first, so the body can be chosen from the
@@ -365,6 +786,11 @@ class MonsterEnv:
             if not self.available:
                 continue
             self.monster = self.available[int(self.rng.integers(len(self.available)))]
+            self._use_task(self._draw_task())
+            self.opponent = self._opponent_for(
+                self._task.opponents[int(self.rng.integers(len(self._task.opponents)))]
+            )
+            self._apply_hearing()
             try:
                 return self._start(
                     load_seed,
@@ -385,10 +811,26 @@ class MonsterEnv:
         task_seed: int,
         skill: int = 2,
         style: tuple[float, float, float] = DEFAULT_STYLE,
+        task: TaskSpec | None = None,
     ) -> np.ndarray:
-        """Begin a deterministic episode from the training placement."""
+        """Begin a deterministic episode from the training placement.
+
+        ``task`` names the episode's task explicitly (the probes); without
+        it, the env's own single task runs. Hearing is the skill table's
+        defaults here, or silence for a deaf env — never the sampled spread,
+        so a probe measures one fixed setting.
+        """
         monsters = self._fresh_load(load_seed, int(skill))
         self.available = tuple(self._available_classes(monsters))
+        self._use_task(task if task is not None else self.tasks[0])
+        if task is not None:
+            self.opponent = self._opponent_for(
+                self._task.opponents[int(self.rng.integers(len(self._task.opponents)))]
+            )
+        if self.deaf:
+            sim.set_hearing(enabled=False)
+        else:
+            sim.set_hearing()
         return self._start(load_seed, monster_choice, task_seed, int(skill), tuple(style), monsters)
 
     # -- one decision ----------------------------------------------------
@@ -403,6 +845,7 @@ class MonsterEnv:
         state = sim.player()
         enemy = self._monster_entity()
         distances, kinds = sim.ray_fan(nav.RAY_PITCHES, nav.RAY_YAWS, nav.RAY_DISTANCE)
+        self._player_rays = (distances, kinds)
         forward, strafe, turn, jump, fire, pitch = (
             int(a)
             for a in self.opponent.act(
@@ -421,6 +864,91 @@ class MonsterEnv:
             buttons=sim.BUTTON_ATTACK if fire else 0,
         )
 
+    def _path_to_player(self, monster_pos, player_pos) -> float | None:
+        """The walking distance from the monster to the player on the walk
+        graph (RETRAIN_SPEC part 1-code): the straight 3D distance when they
+        are close, else the shortest monster -> graph point -> graph point ->
+        player route. None when the graph cannot connect them; the reward's
+        potential then keeps its last value. The graph is built for the
+        player's hull, so this is reward shaping, never an input (map
+        independence rule 2)."""
+        dx = player_pos[0] - monster_pos[0]
+        dy = player_pos[1] - monster_pos[1]
+        dz = player_pos[2] - monster_pos[2]
+        flat = math.hypot(dx, dy)
+        if flat < 128.0 and abs(dz) < 64.0:
+            return float(math.sqrt(flat * flat + dz * dz))
+        monster_arr = np.asarray(monster_pos, dtype=np.float32)
+        player_arr = np.asarray(player_pos, dtype=np.float32)
+        near_monster = np.flatnonzero(np.linalg.norm(self.points - monster_arr, axis=1) < 128.0)
+        near_player = np.flatnonzero(np.linalg.norm(self.points - player_arr, axis=1) < 128.0)
+        if not len(near_monster) or not len(near_player):
+            return None
+        best = None
+        for i in near_monster:
+            leg_monster = float(np.linalg.norm(self.points[i] - monster_arr))
+            for j in near_player:
+                total = (
+                    leg_monster
+                    + float(self.path_distance[i, j])
+                    + float(np.linalg.norm(player_arr - self.points[j]))
+                )
+                if best is None or total < best:
+                    best = total
+        return best if best is not None and np.isfinite(best) else None
+
+    def _potential(self, monster_pos, player_pos) -> float | None:
+        """The approach potential: minus the walking distance, capped at 3 km."""
+        path = self._path_to_player(monster_pos, player_pos)
+        return None if path is None else -min(path, 3000.0) / 1000.0
+
+    def _staged_reward(
+        self,
+        dealt: float,
+        taken: float,
+        won: bool,
+        lost: bool,
+        monster_pos,
+        player_pos,
+        player_sees_monster: bool,
+        player_yaw: float,
+    ) -> float:
+        """The retrain spec's staged reward: the config's terms, coefficient x
+        value, summed for this one decision (part 1-code)."""
+        terms = self.reward_terms
+        if not terms:
+            return 0.0
+        reward = 0.0
+        start = max(self._start_health_value, 1e-6)
+        health_fraction = max(self._prev_monster_health, 0.0) / start
+        if won and terms.get("kill"):
+            reward += terms["kill"]
+        if lost and terms.get("death"):
+            reward += terms["death"]
+        if terms.get("damage"):
+            reward += terms["damage"] * (dealt / 100.0 - taken / start)
+        if terms.get("approach") and health_fraction >= self.approach_min_health:
+            phi_next = self._potential(monster_pos, player_pos)
+            if phi_next is None:
+                phi_next = self._phi  # unknown: the potential keeps its last value
+            if phi_next is not None and self._phi is not None:
+                reward += terms["approach"] * (self.gamma * phi_next - self._phi)
+            self._phi = phi_next
+        if terms.get("hidden_hurt") and health_fraction < 0.5 and not player_sees_monster:
+            reward += terms["hidden_hurt"]
+        if terms.get("exposed_cooling") and self._task.name == "cover" and player_sees_monster:
+            cooldown = self._hook_obs.attack_cooldown if self._hook_obs else 0.0
+            if cooldown > 0.0:
+                reward += terms["exposed_cooling"]
+        if terms.get("flank") and dealt > 0.0:
+            bearing = math.degrees(
+                math.atan2(monster_pos[1] - player_pos[1], monster_pos[0] - player_pos[0])
+            )
+            angle = abs((bearing - player_yaw + 180.0) % 360.0 - 180.0)
+            if angle > 60.0:
+                reward += terms["flank"] * dealt / 100.0
+        return reward
+
     def step(self, action: np.ndarray | None) -> nav.StepResult:
         if self.brain == "policy" and action is not None:
             forward, strafe, turn, attack = (int(a) for a in action)
@@ -433,6 +961,13 @@ class MonsterEnv:
         else:
             self._held = None  # stock brain: QuakeC decides, the hook stays quiet
         self._player_command()
+        if self.reward_name == "staged":
+            entity_before = self._monster_entity()
+            monster_pos_before = (
+                tuple(entity_before.origin) if entity_before is not None else self._hook_origin()
+            )
+            player_before = sim.player()
+            player_pos_before = tuple(player_before.origin)
         sim.step(**self._player_command_args, repeat=nav.FRAME_SKIP)
         self.steps += 1
         state = sim.player()
@@ -451,7 +986,28 @@ class MonsterEnv:
         won = state.health <= 0.0  # any monster's kill counts: they are one team
         lost = entity is None or entity.health <= 0.0
         done = won or lost or self.steps >= self.timeout_steps or sim.level_count() != 0
-        reward = 0.0 if self.reward_name == "sparse" else (dealt - taken) / 100.0
+        if self.reward_name == "staged":
+            entity_after = self._monster_entity()
+            monster_pos_after = (
+                tuple(entity_after.origin) if entity_after is not None else monster_pos_before
+            )
+            player_sees_monster = entity_after is not None and combat.visible_from(
+                state, entity_after, self._player_rays[0]
+            )
+            reward = self._staged_reward(
+                dealt,
+                taken,
+                won,
+                lost,
+                monster_pos_before,
+                player_pos_before,
+                player_sees_monster,
+                self.player_yaw,
+            )
+            # The potential is measured after the decision, for the next one.
+            self._phi = self._potential(monster_pos_after, tuple(state.origin)) or self._phi
+        else:
+            reward = 0.0 if self.reward_name == "sparse" else (dealt - taken) / 100.0
         if won:
             reward += 1.0
         elif lost:

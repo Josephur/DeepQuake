@@ -419,9 +419,19 @@ from deepquake import monster, monster_env, sim
 sim.init()
 env = monster_env.MonsterEnv(
     "e1m1", seed=3, monster="monster_dog",
+    placement="sight",
     opponent=monster_env.PlayerOpponent("shooter"), skills=(2,),
+    min_distance=100.0,
+    max_distance=1200.0,
 )
-obs = env.set_task(*(monster_env.make_tasks(env, 1, 77)[0]))
+obs = None
+for _task_seeds in monster_env.make_tasks(env, 200, 77):
+    try:
+        obs = env.set_task(*_task_seeds)
+        break
+    except RuntimeError:
+        continue  # the pickier placement rejects whole draws
+assert obs is not None, "no usable start in 200 draws"
 entity = env._monster_entity()
 print(json.dumps({
     "shape": list(obs.shape),
@@ -451,9 +461,19 @@ from deepquake import monster, monster_env, sim
 sim.init()
 env = monster_env.MonsterEnv(
     "e2m1", seed=5, monster="monster_enforcer",
+    placement="sight",
     opponent=monster_env.PlayerOpponent("shooter"), skills=(2,),
+    min_distance=100.0,
+    max_distance=1200.0,
 )
-obs = env.set_task(*(monster_env.make_tasks(env, 1, 78)[0]))
+obs = None
+for _task_seeds in monster_env.make_tasks(env, 200, 78):
+    try:
+        obs = env.set_task(*_task_seeds)
+        break
+    except RuntimeError:
+        continue  # the pickier placement rejects whole draws
+assert obs is not None, "no usable start in 200 draws"
 entity = env._monster_entity()
 print(json.dumps({
     "shape": list(obs.shape),
@@ -484,9 +504,19 @@ from deepquake import monster, monster_env, sim
 sim.init()
 env = monster_env.MonsterEnv(
     "e1m2", seed=5, monster="monster_ogre",
+    placement="sight",
     opponent=monster_env.PlayerOpponent("shooter"), skills=(2,),
+    min_distance=100.0,
+    max_distance=1200.0,
 )
-obs = env.set_task(*(monster_env.make_tasks(env, 1, 78)[0]))
+obs = None
+for _task_seeds in monster_env.make_tasks(env, 200, 78):
+    try:
+        obs = env.set_task(*_task_seeds)
+        break
+    except RuntimeError:
+        continue  # the pickier placement rejects whole draws
+assert obs is not None, "no usable start in 200 draws"
 entity = env._monster_entity()
 print(json.dumps({
     "shape": list(obs.shape),
@@ -516,9 +546,19 @@ from deepquake import monster, monster_env, sim
 sim.init()
 env = monster_env.MonsterEnv(
     "e3m6", seed=5, monster="monster_hell_knight",
+    placement="sight",
     opponent=monster_env.PlayerOpponent("shooter"), skills=(2,),
+    min_distance=100.0,
+    max_distance=1200.0,
 )
-obs = env.set_task(*monster_env.make_tasks(env, 1, 78)[0])
+obs = None
+for _task_seeds in monster_env.make_tasks(env, 200, 78):
+    try:
+        obs = env.set_task(*_task_seeds)
+        break
+    except RuntimeError:
+        continue  # the pickier placement rejects whole draws
+assert obs is not None, "no usable start in 200 draws"
 entity = env._monster_entity()
 print(json.dumps({
     "shape": list(obs.shape),
@@ -548,9 +588,19 @@ from deepquake import monster, monster_env, sim
 sim.init()
 env = monster_env.MonsterEnv(
     "e4m7", seed=5, monster="monster_shalrath",
+    placement="sight",
     opponent=monster_env.PlayerOpponent("shooter"), skills=(2,),
+    min_distance=100.0,
+    max_distance=1200.0,
 )
-obs = env.set_task(*monster_env.make_tasks(env, 1, 1)[0])
+obs = None
+for _task_seeds in monster_env.make_tasks(env, 200, 1):
+    try:
+        obs = env.set_task(*_task_seeds)
+        break
+    except RuntimeError:
+        continue  # the pickier placement rejects whole draws
+assert obs is not None, "no usable start in 200 draws"
 entity = env._monster_entity()
 print(json.dumps({
     "shape": list(obs.shape),
@@ -585,9 +635,19 @@ from deepquake import monster, monster_env, sim
 sim.init()
 env = monster_env.MonsterEnv(
     "e1m4", seed=5, monster="monster_knight",
+    placement="sight",
     opponent=monster_env.PlayerOpponent("shooter"), skills=(2,),
+    min_distance=100.0,
+    max_distance=1200.0,
 )
-obs = env.set_task(*monster_env.make_tasks(env, 1, 78)[0])
+obs = None
+for _task_seeds in monster_env.make_tasks(env, 200, 78):
+    try:
+        obs = env.set_task(*_task_seeds)
+        break
+    except RuntimeError:
+        continue  # the pickier placement rejects whole draws
+assert obs is not None, "no usable start in 200 draws"
 entity = env._monster_entity()
 print(json.dumps({
     "shape": list(obs.shape),
@@ -617,9 +677,19 @@ from deepquake import monster, monster_env, sim
 sim.init()
 env = monster_env.MonsterEnv(
     "e2m5", seed=5, monster="monster_demon1",
+    placement="sight",
     opponent=monster_env.PlayerOpponent("shooter"), skills=(2,),
+    min_distance=100.0,
+    max_distance=1200.0,
 )
-obs = env.set_task(*monster_env.make_tasks(env, 1, 78)[0])
+obs = None
+for _task_seeds in monster_env.make_tasks(env, 200, 78):
+    try:
+        obs = env.set_task(*_task_seeds)
+        break
+    except RuntimeError:
+        continue  # the pickier placement rejects whole draws
+assert obs is not None, "no usable start in 200 draws"
 entity = env._monster_entity()
 print(json.dumps({
     "shape": list(obs.shape),
@@ -649,9 +719,19 @@ from deepquake import monster, monster_env, sim
 sim.init()
 env = monster_env.MonsterEnv(
     "e1m8", seed=5, monster="monster_shambler",
+    placement="sight",
     opponent=monster_env.PlayerOpponent("shooter"), skills=(2,),
+    min_distance=100.0,
+    max_distance=1200.0,
 )
-obs = env.set_task(*monster_env.make_tasks(env, 1, 4)[0])
+obs = None
+for _task_seeds in monster_env.make_tasks(env, 200, 4):
+    try:
+        obs = env.set_task(*_task_seeds)
+        break
+    except RuntimeError:
+        continue  # the pickier placement rejects whole draws
+assert obs is not None, "no usable start in 200 draws"
 entity = env._monster_entity()
 print(json.dumps({
     "shape": list(obs.shape),
@@ -799,7 +879,14 @@ for _run in range(2):
     env = monster_env.MonsterEnv(
         "e1m1", seed=3, opponent=monster_env.PlayerOpponent("shooter"), skills=(2,)
     )
-    obs = env.set_task(*(monster_env.make_tasks(env, 1, 55)[0]))
+    obs = None
+    for _task_seeds in monster_env.make_tasks(env, 200, 55):
+        try:
+            obs = env.set_task(*_task_seeds)
+            break
+        except RuntimeError:
+            continue  # the pickier placement rejects whole draws
+    assert obs is not None, "no usable start in 200 draws"
     rng = np.random.default_rng(5)
     first = None
     for _ in range(60):
@@ -822,6 +909,54 @@ def test_monster_env_deterministic():
     require_gamedata()
     out = run_in_subprocess(MONSTER_DETERMINISM, timeout=300)
     assert out[0] == out[1]
+
+
+HUNT_DETERMINISM = """
+import json
+from deepquake import fight_check, monster_env, sim
+
+sim.init()
+task = fight_check.hunt_task()
+env = monster_env.MonsterEnv(
+    "e1m1", seed=2026, monster="monster_army",
+    placement="sight",
+    opponent=monster_env.PlayerOpponent("still"), others_passive=True,
+    timeout_steps=int(task.timeout_steps), min_distance=task.min_distance,
+    max_distance=task.max_distance, skills=(2,),
+)
+script = fight_check.HuntScript()
+hashes = []
+usable = 0
+for task_seeds in monster_env.make_tasks(env, 300, 2026):
+    if usable == 5:
+        break
+    try:
+        obs = env.set_task(*task_seeds, task=task)
+    except RuntimeError:
+        continue  # no hidden start in this draw: the probe takes the next
+    usable += 1
+    script.reset()
+    while True:
+        result = env.step(script(obs))
+        obs = result.obs
+        if result.done:
+            break
+    hashes.append(sim.state_hash())
+print(json.dumps({"hashes": hashes, "usable": usable}))
+"""
+
+
+@pytest.mark.gamedata
+def test_hunt_task_deterministic():
+    """The hunt probe's episode shape (player hidden 400-900 away, a camper,
+    720 decisions) is deterministic too: same seed and the same script brain
+    give the same simulator states, across processes (#36's rule for the
+    stage-1 machinery)."""
+    require_gamedata()
+    first = run_in_subprocess(HUNT_DETERMINISM, timeout=900)
+    second = run_in_subprocess(HUNT_DETERMINISM, timeout=900)
+    assert first["usable"] == 5, first
+    assert first["hashes"] == second["hashes"]
 
 
 ATTACK_FACING_EPISODE = """

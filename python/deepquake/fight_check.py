@@ -42,7 +42,18 @@ models-v11, #65). Passing therefore shows only that the model is not
 *worse* than the body's defaults. It does not show the model learned
 anything. A model whose numbers match the random column has not.
 
-The model passes when every class passes. The report,
+From stage 1 on, a checkpoint is also measured on the **hunt** probe
+(RETRAIN_SPEC Stage 1): the player starts hidden 400-900 units away and a
+camper holds the ground, so the monster has to *find* the fight by sound.
+The brains are the checkpoint, the stage's **script** (the bee-line
+hunt reference), random, idle, and **deaf** (the checkpoint with hearing
+off, which shows whether the model uses what it hears). Measured per
+brain: the share of tasks in which the monster ever saw the live player
+(:data:`EPISODES_HUNT`-style found rate), the kill rate, and the median
+decisions to first sight.
+
+The model passes when every class passes on every probe up to its stage.
+The report,
 ``fight_check.json`` beside the checkpoint, carries the checkpoint's
 SHA-256, so it vouches for that file and no other. It also records which
 stage of ``docs/RETRAIN_SPEC.md`` trained the checkpoint, and for every
@@ -75,7 +86,9 @@ import numpy as np
 from . import monster_env, nav, sim
 
 REPORT_NAME = "fight_check.json"
-REPORT_VERSION = 2
+# 2: the stage-0 sight probe. 3: the report nests each probe's rows under
+# "sight"/"hunt" and adds the hunt probe's found rates (stage 1).
+REPORT_VERSION = 3
 
 #: The reference must kill the standing player this often for a class to be
 #: measurable at all.
@@ -109,7 +122,29 @@ IDLE_DAMAGE_LIMIT = 0.10
 #: The probes each stage of the retrain spec adds to the check. A stage's
 #: checkpoint must pass every probe up to its own; the sight probe, the one
 #: above, is all stage 0 has.
-PROBES = {0: ("sight",)}
+PROBES = {0: ("sight",), 1: ("hunt",)}
+#: The hunt probe's own constants (RETRAIN_SPEC Stage 1; the *proposed*
+#: values became binding when this part merged them).
+EPISODES_HUNT = 40
+HUNT_MIN_DISTANCE = 400.0
+HUNT_MAX_DISTANCE = 900.0
+HUNT_TIMEOUT_STEPS = 720
+#: H1: the model finds the player this much more often than the script.
+HUNT_MODEL_OVER_SCRIPT = 0.15
+#: H2: ... than random.
+HUNT_MODEL_OVER_RANDOM = 0.30
+#: H3: no class hunts worse than the script minus this much.
+HUNT_PER_CLASS_SLACK = 0.10
+#: H5: ... and it uses what it hears: the model must find the player this
+#: much more often than its own deaf self.
+HUNT_DEAF_GAP = 0.10
+#: H6, the probe's own gate: the script must beat random by at least this
+#: much (the probe says something about hunting)...
+HUNT_GATE_SCRIPT_EDGE = 0.15
+#: ...and must not already find the player more often than this (nothing
+#: left for a model to beat). Either miss makes the class unmeasured, not
+#: failed: the probe cannot judge, it does not say the model is bad.
+HUNT_GATE_SCRIPT_CEILING = 0.80
 
 #: A level that stocks each class, in order of preference.
 CLASS_MAPS = {
@@ -131,6 +166,20 @@ CLASS_MAPS = {
     # 40% (floor 50%), so both of part 0C's maps are out.
     "monster_wizard": ("e3m6", "e2m4"),
 }
+
+
+def hunt_task() -> monster_env.TaskSpec:
+    """The hunt probe's episode: the player hidden 400-900 units away, a
+    camper holding the ground, one minute to find and kill it."""
+    return monster_env.TaskSpec(
+        name="hunt",
+        weight=1.0,
+        placement="hidden",
+        min_distance=HUNT_MIN_DISTANCE,
+        max_distance=HUNT_MAX_DISTANCE,
+        timeout_steps=HUNT_TIMEOUT_STEPS,
+        opponents=("camper",),
+    )
 
 
 def probes_up_to(stage: int) -> tuple[str, ...]:
@@ -169,6 +218,53 @@ def _client_in_sight(hook: sim.HookObservation | None) -> sim.HookVisible | None
     return None
 
 
+class HuntScript:
+    """The stage-1 scripted hunt (RETRAIN_SPEC Stage 1) as a policy object,
+    reading only the observation vector: attack a visible player, else chase
+    the heard noise, else chase the last seen place, else stand and wait.
+
+    When a wall blocks the beeline, it slides in one direction until the
+    wall clears. A memoryless turn re-beelined into the wall every second
+    decision and never cleared a corner: the #77 smoke measured a found rate
+    of zero for the script and fifteen for random, which is backwards.
+    """
+
+    def __init__(self) -> None:
+        self.slide = 0
+
+    def reset(self) -> None:
+        self.slide = 0
+
+    def __call__(self, obs: np.ndarray) -> np.ndarray:
+        base = 2 * len(nav.RAY_PITCHES) * nav.RAY_YAWS
+
+        def turn_toward(forward: float, left: float) -> int:
+            wanted = math.degrees(math.atan2(left, forward))
+            return int(np.argmin([abs(wanted - step) for step in monster_env.MONSTER_TURN_DEGREES]))
+
+        # The target blocks are four channels each (monster.py's
+        # _target_channels): unit forward, unit left, height, then distance.
+        if obs[base + 11] == 1:  # the enemy is visible: charge and attack
+            turn = turn_toward(obs[base + 7], obs[base + 8])
+            forward = 2 if obs[base + 10] * 1024.0 > 120.0 else 1
+            return np.array([forward, 1, turn, 1])
+        chase = None
+        if obs[base + 28] == 1 and obs[base + 26] * 1024.0 > 64.0:  # a heard noise
+            chase = (obs[base + 23], obs[base + 24])
+        elif obs[base + 18] == 1 and obs[base + 16] * 1024.0 > 64.0:  # the last seen place
+            chase = (obs[base + 13], obs[base + 14])
+        if chase is None:
+            self.slide = 0
+            return np.array([1, 1, 3, 0])
+        wall = obs[0] < 0.1  # a wall within 77 units straight ahead
+        if wall:
+            self.slide = 10  # keep sliding for ten decisions before re-beelining
+        elif self.slide > 0:
+            self.slide -= 1
+        turn = 6 if self.slide > 0 else turn_toward(*chase)
+        return np.array([2, 1, turn, 0])
+
+
 def reference_action(env: monster_env.MonsterEnv) -> np.ndarray:
     """The scripted reference: turn to the player, walk up, hold attack."""
     stop = np.array([1, 1, monster_env.MONSTER_TURN_DEGREES.index(0.0), 0])
@@ -189,36 +285,47 @@ def run_class(
     brain: str,
     placement: str = "sight",
     opponent: str = "still",
+    task: monster_env.TaskSpec | None = None,
+    deaf: bool = False,
 ) -> dict:
     """One class on one map, played by ``brain``.
 
-    'checkpoint', the scripted 'reference', 'random' (uniform actions) or
-    'idle' (never moves, never attacks).
+    'checkpoint', the scripted 'reference', the stage scripts ('hunt'),
+    'random' (uniform actions) or 'idle' (never moves, never attacks).
+    ``task`` replaces the env's own episode shape (the hunt probe), and
+    ``deaf`` silences the monster's hearing (the hunt probe's deaf column).
     """
     try:
         sim.init()
     except sim.SimError as exc:
         if "may only be called once" not in str(exc):
             raise  # pool workers are reused: already initialised
-    points = nav.NavEnv(map_name, seed=SEED).points
+    env_graph = nav.NavEnv(map_name, seed=SEED)
+    points = env_graph.points
     env = monster_env.MonsterEnv(
         map_name,
         seed=SEED,
         monster=classname,
         opponent=monster_env.PlayerOpponent(opponent),
-        timeout_steps=TIMEOUT_STEPS,
-        min_distance=MIN_DISTANCE,
-        max_distance=MAX_DISTANCE,
+        timeout_steps=TIMEOUT_STEPS if task is None else task.timeout_steps,
+        min_distance=MIN_DISTANCE if task is None else task.min_distance,
+        max_distance=MAX_DISTANCE if task is None else task.max_distance,
         skills=(SKILL,),
         points=points,
+        path_distance=env_graph.path_distance,
         placement=placement,
         others_passive=True,
+        deaf=deaf,
+        tasks=(task,) if task is not None else None,
     )
     policy = None
     if brain == "idle":
 
         def policy(_obs):
             return np.array([1, 1, monster_env.MONSTER_TURN_DEGREES.index(0.0), 0])
+
+    if brain == "script":
+        policy = HuntScript()
 
     if brain == "random":
         rng = np.random.default_rng(SEED)
@@ -235,28 +342,39 @@ def run_class(
         policy = TrainedPolicy(Path(checkpoint), SEED)
     # Not every stocked monster has a spot in the band it can see: the fixed
     # task list is long, and the first EPISODES usable tasks are played.
-    tasks = monster_env.make_tasks(env, EPISODES * TASK_POOL, SEED)
+    tasks = monster_env.make_tasks(
+        env, (EPISODES if task is None else EPISODES_HUNT) * TASK_POOL, SEED
+    )
+    episodes_wanted = EPISODES if task is None else EPISODES_HUNT
     usable = kills = damaged = 0
     sight_decisions = facing_decisions = attack_presses = 0
+    found_tasks = 0
+    first_sights: list[int] = []
     closest: list[float] = []
-    for task in tasks:
-        if usable == EPISODES:
+    for task_seeds in tasks:
+        if usable == episodes_wanted:
             break
         try:
-            obs = env.set_task(*task)
+            obs = env.set_task(*task_seeds, task=task)
         except RuntimeError:
             continue  # the level has no such start: not a usable task
-        if placement == "sight" and _client_in_sight(env._hook_obs) is None:
+        if env.placement == "sight" and _client_in_sight(env._hook_obs) is None:
             continue  # the monster cannot see the player from here
+        if env.placement == "hidden" and _client_in_sight(env._hook_obs) is not None:
+            continue  # the placement leaked: the monster already sees the player
         usable += 1
+        found = False
         if hasattr(policy, "reset"):
             policy.reset()
         nearest = float("inf")
         while True:
             client = _client_in_sight(env._hook_obs)
             entity = env._monster_entity()
-            if client is not None and entity is not None:
+            if client is not None and client.health > 0 and entity is not None:
                 sight_decisions += 1
+                if not found:
+                    found = True
+                    first_sights.append(env.steps)
                 bearing = math.degrees(math.atan2(client.relative[1], client.relative[0]))
                 if _angle(entity.yaw, bearing) <= FACING_DEGREES:
                     facing_decisions += 1
@@ -269,6 +387,7 @@ def run_class(
                 break
         kills += int(result.success)
         damaged += int(env._first_damage_dealt is not None)
+        found_tasks += int(found)
         if math.isfinite(nearest):
             closest.append(nearest)
     return {
@@ -279,6 +398,10 @@ def run_class(
         "facing_fraction": facing_decisions / sight_decisions if sight_decisions else 0.0,
         "sight_decisions": sight_decisions,
         "attack_presses": attack_presses,
+        "found_rate": found_tasks / usable if usable else 0.0,
+        "median_decisions_to_first_sight": (
+            float(np.median(first_sights)) if first_sights else None
+        ),
         "mean_closest_distance": float(np.mean(closest)) if closest else None,
     }
 
@@ -335,6 +458,89 @@ def judge_class(policy: dict, reference: dict, idle: dict | None = None) -> list
     return reasons
 
 
+def hunt_gate_reasons(script_found: float, random_found: float) -> list[str]:
+    """Why the hunt probe cannot judge a class here; empty when it can. The
+    script must beat random by the gate's edge (the probe says something
+    about hunting) and must not already find the player above the ceiling
+    (nothing left to beat)."""
+    reasons = []
+    if script_found - random_found < HUNT_GATE_SCRIPT_EDGE:
+        reasons.append(
+            f"unmeasured: the script's found rate ({script_found:.0%}) does not beat "
+            f"random's ({random_found:.0%}) by {HUNT_GATE_SCRIPT_EDGE:.0%}, so the probe "
+            f"says nothing about hunting"
+        )
+    elif script_found > HUNT_GATE_SCRIPT_CEILING:
+        reasons.append(
+            f"unmeasured: the script already finds the player in {script_found:.0%} of "
+            f"tasks (the ceiling is {HUNT_GATE_SCRIPT_CEILING:.0%}), leaving the model "
+            f"nothing to beat"
+        )
+    return reasons
+
+
+def judge_hunt(report: dict, classes: list[str]) -> dict[str, list[str]]:
+    """The hunt probe's failure reasons per class (RETRAIN_SPEC Stage 1):
+    bars H1-H5 over the aggregates, plus the sight probe (H6) which is
+    judged as before. A class whose hunt row is missing fails as unmeasured.
+    """
+    failures: dict[str, list[str]] = {}
+
+    def aggregate(brain: str, field: str) -> float:
+        rows = [report["classes"][name]["hunt"][brain] for name in classes]
+        return sum(row[field] for row in rows) / max(len(rows), 1)
+
+    for classname in classes:
+        measured = report.get("classes", {}).get(classname, {})
+        if "hunt" not in measured:
+            failures[classname] = ["not measured on the hunt probe"]
+    if failures:
+        return failures
+
+    found_script = aggregate("script", "found_rate")
+    found_random = aggregate("random", "found_rate")
+    found_model = aggregate("checkpoint", "found_rate")
+    found_deaf = aggregate("deaf", "found_rate")
+    kill_model = aggregate("checkpoint", "kill_rate")
+    kill_script = aggregate("script", "kill_rate")
+
+    gate = hunt_gate_reasons(found_script, found_random)
+    if gate:
+        failures["hunt"] = gate
+        return failures
+
+    if found_model < found_script + HUNT_MODEL_OVER_SCRIPT:
+        failures.setdefault("hunt", []).append(
+            f"H1: the model finds the player in {found_model:.0%} of tasks; the script "
+            f"finds {found_script:.0%}, so {found_script + HUNT_MODEL_OVER_SCRIPT:.0%} is "
+            f"required"
+        )
+    if found_model < found_random + HUNT_MODEL_OVER_RANDOM:
+        failures.setdefault("hunt", []).append(
+            f"H2: the model finds the player in {found_model:.0%} of tasks; random finds "
+            f"{found_random:.0%}, so {found_random + HUNT_MODEL_OVER_RANDOM:.0%} is required"
+        )
+    for classname in classes:
+        found = report["classes"][classname]["hunt"]["checkpoint"]["found_rate"]
+        if found < found_script - HUNT_PER_CLASS_SLACK:
+            failures.setdefault("hunt", []).append(
+                f"H3: {classname} finds the player in {found:.0%} of tasks, under the "
+                f"script's {found_script:.0%} minus {HUNT_PER_CLASS_SLACK:.0%}"
+            )
+    if kill_model < kill_script:
+        failures.setdefault("hunt", []).append(
+            f"H4: the model kills in {kill_model:.0%} of tasks; the script kills in "
+            f"{kill_script:.0%}"
+        )
+    if found_model - found_deaf < HUNT_DEAF_GAP:
+        failures.setdefault("hunt", []).append(
+            f"H5: the model finds the player {found_model:.0%} with hearing and "
+            f"{found_deaf:.0%} without, under the {HUNT_DEAF_GAP:.0%} gap that shows it "
+            f"using what it hears"
+        )
+    return failures
+
+
 def _require_stage(report: dict) -> None:
     """Refuse a checkpoint that records no spec stage: it was trained before
     ``docs/RETRAIN_SPEC.md``, and the check's stages do not apply to it."""
@@ -354,10 +560,11 @@ def judge(report: dict, classes: list[str]) -> dict[str, list[str]]:
         if measured is None:
             failures[classname] = ["not measured"]
             continue
-        if "idle" not in measured:
+        sight = measured.get("sight", measured)  # v2 reports keep the flat shape
+        if "idle" not in sight:
             failures[classname] = ["unmeasured: the idle control was not played on this map"]
             continue
-        reasons = judge_class(measured["checkpoint"], measured["reference"], measured["idle"])
+        reasons = judge_class(sight["checkpoint"], sight["reference"], sight["idle"])
         if reasons:
             failures[classname] = reasons
     return failures
@@ -380,6 +587,10 @@ def require_passing_report(checkpoint: Path, classes: list[str]) -> None:
         raise SystemExit(f"{path} was made for a different checkpoint file. Run: {command}")
     _require_stage(report)
     failures = judge(report, classes)
+    if (report.get("stage") or 0) >= 1:
+        hunt_failures = judge_hunt(report, classes)
+        if hunt_failures:
+            failures = {**failures, **hunt_failures}
     if failures:
         lines = [f"  {name}: {reason}" for name, reasons in failures.items() for reason in reasons]
         raise SystemExit(
@@ -395,40 +606,94 @@ def _bars_table(report: dict, classes: list[str]) -> None:
         f"{'hurt: idle':>10} {'facing: ref':>11}  verdict"
     )
     for name in classes:
-        cells = report["classes"][name]
-        ref, rnd, idle = cells["reference"], cells["random"], cells["idle"]
+        cell = report["classes"][name]
+        sight = cell["sight"]
+        ref, rnd, idle = sight["reference"], sight["random"], sight["idle"]
         print(
-            f"{name:<22} {cells['map']:<6} {ref['kill_rate']:>10.0%} {rnd['kill_rate']:>7.0%} "
+            f"{name:<22} {cell['map']:<6} {ref['kill_rate']:>10.0%} {rnd['kill_rate']:>7.0%} "
             f"{idle['kill_rate']:>6.0%} {idle['damage_rate']:>10.0%} "
             f"{ref['facing_fraction']:>11.0%}  "
-            + ("measurable" if not cells["reasons"] else "UNMEASURABLE")
+            + ("measurable" if not sight["reasons"] else "UNMEASURABLE")
         )
+        if "hunt" in cell:
+            hunt = cell["hunt"]
+            script, hunt_idle = hunt["script"], hunt["idle"]
+            print(
+                f"{'  hunt':<22} {cell['map']:<6} {script['kill_rate']:>10.0%} "
+                f"{hunt['random']['kill_rate']:>7.0%} {hunt_idle['kill_rate']:>6.0%} "
+                f"{hunt_idle['damage_rate']:>10.0%} {'':>11}  "
+                + ("measurable" if not hunt["reasons"] else "UNMEASURABLE")
+            )
     for name in classes:
-        for reason in report["classes"][name]["reasons"]:
-            print(f"  {name}: {reason}")
+        cell = report["classes"][name]
+        for probe in ("sight", "hunt"):
+            for reason in cell.get(probe, {}).get("reasons", []):
+                print(f"  {name} ({probe}): {reason}")
 
 
 def measure_bars(stage: int, classes: list[str], jobs: int) -> dict:
-    """The reference, random and idle brains on every probe up to ``stage``,
-    for each class on its first listed map: what a checkpoint of that stage
-    will be measured against."""
-    work = [(name, brain) for name in classes for brain in ("reference", "random", "idle")]
+    """The bar brains on every probe up to ``stage``, for each class on its
+    first listed map: what a checkpoint of that stage will be measured
+    against. The sight probe plays the reference, random and idle; the hunt
+    probe adds the script."""
+    hunt = "hunt" in probes_up_to(stage)
+    # Each probe's anchor brain plus the two controls: the sight probe is
+    # anchored by the reference (the sight script), the hunt probe by the
+    # hunt script (whose gate also needs the random row, and whose
+    # placement check needs the idle one).
+    work = [
+        (name, probe, brain)
+        for name in classes
+        for probe in probes_up_to(stage)
+        for brain in (
+            ("script", "random", "idle") if probe == "hunt" else ("reference", "random", "idle")
+        )
+    ]
     with ProcessPoolExecutor(max_workers=jobs) as pool:
         futures = {
-            (name, brain): pool.submit(run_class, name, CLASS_MAPS[name][0], "", brain)
-            for name, brain in work
+            (name, probe, brain): pool.submit(
+                run_class,
+                name,
+                CLASS_MAPS[name][0],
+                "",
+                brain,
+                task=hunt_task() if probe == "hunt" else None,
+            )
+            for name, probe, brain in work
         }
         measured = {key: future.result() for key, future in futures.items()}
     cells = {}
     for name in classes:
-        reference, random, idle = (measured[(name, b)] for b in ("reference", "random", "idle"))
-        cells[name] = {
+        reference = measured[(name, "sight", "reference")]
+        random = measured[(name, "sight", "random")]
+        idle = measured[(name, "sight", "idle")]
+        cell = {
             "map": CLASS_MAPS[name][0],
-            "reference": reference,
-            "random": random,
-            "idle": idle,
-            "reasons": probe_verdict(reference, idle),
+            "sight": {
+                "reference": reference,
+                "random": random,
+                "idle": idle,
+                "reasons": probe_verdict(reference, idle),
+            },
         }
+        if hunt:
+            script = measured[(name, "hunt", "script")]
+            hunt_random = measured[(name, "hunt", "random")]
+            hunt_idle = measured[(name, "hunt", "idle")]
+            reasons = hunt_gate_reasons(script["found_rate"], hunt_random["found_rate"])
+            if hunt_idle["found_rate"] > 0.0:
+                reasons.append(
+                    f"unmeasured: a monster that never moves or attacks finds the hidden "
+                    f"player in {hunt_idle['found_rate']:.0%} of tasks, so the placement "
+                    f"does not hide"
+                )
+            cell["hunt"] = {
+                "script": script,
+                "random": hunt_random,
+                "idle": hunt_idle,
+                "reasons": reasons,
+            }
+        cells[name] = cell
     return {
         "version": REPORT_VERSION,
         "stage": stage,
@@ -438,6 +703,7 @@ def measure_bars(stage: int, classes: list[str], jobs: int) -> dict:
             "idle_kill_limit": IDLE_KILL_LIMIT,
             "idle_damage_limit": IDLE_DAMAGE_LIMIT,
             "episodes": EPISODES,
+            "episodes_hunt": EPISODES_HUNT,
             "min_usable": MIN_USABLE,
             "skill": SKILL,
             "seed": SEED,
@@ -481,7 +747,13 @@ def main() -> None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, indent=2) + "\n")
         print(f"wrote {out_path}")
-        unmeasured = [name for name in classes if report["classes"][name]["reasons"]]
+        unmeasured = [
+            name
+            for name in classes
+            if any(
+                report["classes"][name].get(probe, {}).get("reasons") for probe in ("sight", "hunt")
+            )
+        ]
         print(
             "Every class measurable on its listed map."
             if not unmeasured
@@ -500,14 +772,30 @@ def main() -> None:
     if unknown:
         raise SystemExit(f"no probe map is listed for {unknown}: add it to CLASS_MAPS")
 
-    brains = ("reference", "random", "idle", "checkpoint")
-    work = [(name, brain) for name in classes for brain in brains]
+    stage = checkpoint.get("stage") or 0
+    hunt = stage >= 1 and "hunt" in probes_up_to(stage)
+    # The sight probe's brains, then the hunt probe's: distinct measurement
+    # keys, because the same brain plays two different episode shapes.
+    work = []
+    for name in classes:
+        work += [(name, "sight", brain) for brain in ("reference", "random", "idle", "checkpoint")]
+        if hunt:
+            work += [
+                (name, "hunt", brain)
+                for brain in ("script", "random", "idle", "checkpoint", "deaf")
+            ]
     with ProcessPoolExecutor(max_workers=args.jobs) as pool:
         futures = {
-            (name, brain): pool.submit(
-                run_class, name, CLASS_MAPS[name][0], str(args.checkpoint), brain
+            (name, probe, brain): pool.submit(
+                run_class,
+                name,
+                CLASS_MAPS[name][0],
+                str(args.checkpoint),
+                brain,
+                task=hunt_task() if probe == "hunt" else None,
+                deaf=brain == "deaf",
             )
-            for name, brain in work
+            for name, probe, brain in work
         }
         measured = {key: future.result() for key, future in futures.items()}
 
@@ -524,6 +812,7 @@ def main() -> None:
             "idle_kill_limit": IDLE_KILL_LIMIT,
             "idle_damage_limit": IDLE_DAMAGE_LIMIT,
             "episodes": EPISODES,
+            "episodes_hunt": EPISODES_HUNT,
             "skill": SKILL,
             "seed": SEED,
         },
@@ -531,16 +820,34 @@ def main() -> None:
             name: {
                 "map": CLASS_MAPS[name][0],
                 "probe_map": probe_split(CLASS_MAPS[name][0], checkpoint),
-                "checkpoint": measured[(name, "checkpoint")],
-                "reference": measured[(name, "reference")],
-                "random": measured[(name, "random")],
-                "idle": measured[(name, "idle")],
+                "sight": {
+                    "checkpoint": measured[(name, "sight", "checkpoint")],
+                    "reference": measured[(name, "sight", "reference")],
+                    "random": measured[(name, "sight", "random")],
+                    "idle": measured[(name, "sight", "idle")],
+                },
+                **(
+                    {
+                        "hunt": {
+                            "checkpoint": measured[(name, "hunt", "checkpoint")],
+                            "script": measured[(name, "hunt", "script")],
+                            "random": measured[(name, "hunt", "random")],
+                            "idle": measured[(name, "hunt", "idle")],
+                            "deaf": measured[(name, "hunt", "deaf")],
+                        }
+                    }
+                    if hunt
+                    else {}
+                ),
             }
             for name in classes
         },
     }
-    # A checkpoint with no stage is refused here, before any report is written.
     failures = judge(report, classes)
+    if hunt:
+        hunt_failures = judge_hunt(report, classes)
+        if hunt_failures:
+            failures = {**failures, **hunt_failures}
     report["failures"] = failures
     report["passed"] = not failures
 
@@ -549,12 +856,12 @@ def main() -> None:
         f"{'facing':>8} {'reference':>10} {'random':>7}  verdict"
     )
     for name in classes:
-        cells = report["classes"][name]
+        sight = report["classes"][name]["sight"]
         mine, ref, rnd, idle = (
-            cells["checkpoint"],
-            cells["reference"],
-            cells["random"],
-            cells["idle"],
+            sight["checkpoint"],
+            sight["reference"],
+            sight["random"],
+            sight["idle"],
         )
         print(
             f"{name:<22} {mine['kill_rate']:>7.0%} {ref['kill_rate']:>10.0%} "
@@ -562,6 +869,42 @@ def main() -> None:
             f"{ref['facing_fraction']:>10.0%} {rnd['facing_fraction']:>7.0%}  "
             + ("FAIL" if name in failures else "pass")
         )
+        if hunt and "hunt" in report["classes"][name]:
+            hunt = report["classes"][name]["hunt"]
+            found = {
+                brain: hunt[brain]["found_rate"]
+                for brain in ("checkpoint", "script", "random", "deaf")
+            }
+            print(
+                f"{'  hunt found':<22} {found['checkpoint']:>7.0%} {found['script']:>10.0%} "
+                f"{found['random']:>7.0%} {'':>6} {'':>8} {'':>10} {'':>7}"
+            )
+            medians = [
+                hunt[brain]["median_decisions_to_first_sight"] for brain in ("checkpoint", "script")
+            ]
+            print(
+                f"{'  hunt first sight':<22} "
+                f"median: model {medians[0]}, script {medians[1]} (decisions, found tasks)"
+            )
+    print(
+        f"stage {report['stage']}; probe maps: "
+        + ", ".join(
+            f"{name} {report['classes'][name]['map']} ({report['classes'][name]['probe_map']})"
+            for name in classes
+        )
+    )
+    print(
+        "The random column is random button presses in the same body. A model whose "
+        "numbers match it has learned nothing this probe can see."
+    )
+    for name, reasons in failures.items():
+        for reason in reasons:
+            print(f"  {name}: {reason}")
+    out_path = args.checkpoint.parent / REPORT_NAME
+    out_path.write_text(json.dumps(report, indent=2) + "\n")
+    print(f"wrote {out_path}")
+    print("PASSED" if report["passed"] else "FAILED: this model must not be released")
+    raise SystemExit(0 if report["passed"] else 1)
     print(
         f"stage {report['stage']}; probe maps: "
         + ", ".join(

@@ -574,6 +574,14 @@ line.
 - Order of work: a **player agent** learns movement and navigation, then
   combat. Monster policies are then trained against a pool of player agents
   (and scripted opponents) so they do not overfit to one opponent.
+- Monster episodes are **tasks** (`docs/RETRAIN_SPEC.md`): each names its
+  placement, distance band, time limit and player opponents, and a stage's
+  config lists the mix a run trains on. A stage's reward is the sum of
+  configured terms (the "staged reward"): kill, death, damage dealt minus
+  taken, progress along the walking route to the player, and per-task terms
+  (hurt while hidden, cooling down while exposed, damage out of the
+  player's view). Each stage's `fight_check` probe measures a model against
+  reference, random and scripted brains before it can be released.
 - Curriculum: empty rooms, then real maps; single monster, then groups.
 - Checkpoints are ordinary PyTorch files, which load on CUDA or CPU
   regardless of where they were trained. For the client they will be

@@ -62,8 +62,18 @@ def _write_fight_check(
     stage=1,
     idle_kill=0.0,
     idle_damage=0.0,
+    found_model=0.9,
+    found_script=0.7,
+    found_random=0.2,
+    found_deaf=0.5,
+    hunt_kill_model=0.8,
+    hunt_kill_script=0.7,
 ):
-    """A fight-check report for ``run``'s checkpoint with the given numbers."""
+    """A fight-check report for ``run``'s checkpoint with the given numbers.
+
+    Version 3 nests each probe's rows under "sight"/"hunt"; a stage-1 report
+    carries a passing hunt section unless the found-rate knobs break it.
+    """
     from deepquake import fight_check
 
     side = {
@@ -73,24 +83,37 @@ def _write_fight_check(
         "facing_fraction": 0.95,
         "sight_decisions": 500,
     }
+    sight = {
+        "reference": dict(side),
+        "checkpoint": {**side, "kill_rate": kill_rate, "facing_fraction": facing},
+        "random": dict(side),
+        "idle": {
+            "usable_tasks": 20,
+            "kill_rate": idle_kill,
+            "damage_rate": idle_damage,
+            "facing_fraction": 0.0,
+            "sight_decisions": 500,
+        },
+    }
+    cell = {"sight": sight}
+    if stage >= 1:
+        found = {"usable_tasks": 40, "facing_fraction": 0.9, "sight_decisions": 100}
+        cell["hunt"] = {
+            "checkpoint": {
+                **found,
+                "kill_rate": hunt_kill_model,
+                "found_rate": found_model,
+            },
+            "script": {**found, "kill_rate": hunt_kill_script, "found_rate": found_script},
+            "random": {**found, "kill_rate": 0.1, "found_rate": found_random},
+            "idle": {**found, "kill_rate": 0.0, "damage_rate": 0.0, "found_rate": 0.0},
+            "deaf": {**found, "kill_rate": 0.5, "found_rate": found_deaf},
+        }
     report = {
         "version": fight_check.REPORT_VERSION,
         "checkpoint_sha256": sha or fight_check.sha256_file(run / "checkpoint.pt"),
         "stage": stage,
-        "classes": {
-            name: {
-                "reference": dict(side),
-                "checkpoint": {**side, "kill_rate": kill_rate, "facing_fraction": facing},
-                "idle": {
-                    "usable_tasks": 20,
-                    "kill_rate": idle_kill,
-                    "damage_rate": idle_damage,
-                    "facing_fraction": 0.0,
-                    "sight_decisions": 500,
-                },
-            }
-            for name in classes
-        },
+        "classes": {name: dict(cell) for name in classes},
     }
     if passed is not None:
         report["passed"] = passed
@@ -253,6 +276,121 @@ def test_the_idle_control_unmeasures_a_map_the_level_fights_on(tmp_path):
         fight_check.require_passing_report(run / "checkpoint.pt", ["monster_army"])
 
 
+def test_the_hunt_gate_unmeasures_a_probe_the_script_cannot_anchor():
+    """The hunt probe needs a script that finds the hidden player more often
+    than random but not always; either miss is unmeasured, not failed."""
+    from deepquake import fight_check
+
+    assert fight_check.HUNT_GATE_SCRIPT_EDGE == 0.15
+    assert fight_check.HUNT_GATE_SCRIPT_CEILING == 0.80
+    assert fight_check.hunt_gate_reasons(0.70, 0.20) == []
+    edge = fight_check.hunt_gate_reasons(0.50, 0.40)
+    assert len(edge) == 1 and "does not beat" in edge[0] and "unmeasured" in edge[0]
+    ceiling = fight_check.hunt_gate_reasons(0.85, 0.20)
+    assert len(ceiling) == 1 and "already finds" in ceiling[0] and "unmeasured" in ceiling[0]
+
+
+def _hunt_report(classes, **rates):
+    """A v3 report whose hunt rows all carry the same found/kill rates."""
+    from deepquake import fight_check
+
+    def row(found, killed):
+        return {"usable_tasks": 40, "found_rate": found, "kill_rate": killed}
+
+    rates.setdefault("checkpoint", (0.9, 0.8))
+    rates.setdefault("script", (0.7, 0.7))
+    rates.setdefault("random", (0.2, 0.1))
+    rates.setdefault("idle", (0.0, 0.0))
+    rates.setdefault("deaf", (0.5, 0.5))
+    cell = {
+        "sight": {
+            "checkpoint": {"usable_tasks": 20, "kill_rate": 0.9, "facing_fraction": 0.95},
+            "reference": {"usable_tasks": 20, "kill_rate": 0.9, "facing_fraction": 0.95},
+            "random": {"usable_tasks": 20, "kill_rate": 0.9, "facing_fraction": 0.95},
+            "idle": {"usable_tasks": 20, "kill_rate": 0.0, "damage_rate": 0.0},
+        },
+        "hunt": {
+            brain: row(*rates[brain])
+            for brain in ("checkpoint", "script", "random", "idle", "deaf")
+        },
+    }
+    return {
+        "version": fight_check.REPORT_VERSION,
+        "stage": 1,
+        "classes": {name: dict(cell) for name in classes},
+    }
+
+
+def test_the_hunt_bars_judge_a_model():
+    """H1-H5 over the found rates, per the retrain spec's stage 1."""
+    from deepquake import fight_check
+
+    classes = ["monster_army", "monster_dog"]
+    assert fight_check.judge_hunt(_hunt_report(classes), classes) == {}
+
+    # H1: fifteen points over the script, in aggregate.
+    report = _hunt_report(classes, checkpoint=(0.80, 0.8), script=(0.70, 0.7))
+    reasons = fight_check.judge_hunt(report, classes)
+    assert list(reasons) == ["hunt"] and reasons["hunt"][0].startswith("H1:")
+    # H2: thirty points over random.
+    report = _hunt_report(classes, checkpoint=(0.45, 0.8))
+    reasons = fight_check.judge_hunt(report, classes)
+    assert any(reason.startswith("H2:") for reason in reasons["hunt"])
+    # H3: no class hunts materially worse than the script.
+    report = _hunt_report(classes)
+    report["classes"]["monster_dog"]["hunt"]["checkpoint"]["found_rate"] = 0.55
+    reasons = fight_check.judge_hunt(report, classes)
+    assert any(reason.startswith("H3:") and "monster_dog" in reason for reason in reasons["hunt"])
+    # H4: the model must kill at least as often as the script.
+    report = _hunt_report(classes, checkpoint=(0.9, 0.5))
+    reasons = fight_check.judge_hunt(report, classes)
+    assert any(reason.startswith("H4:") for reason in reasons["hunt"])
+    # H5: it uses what it hears.
+    report = _hunt_report(classes, checkpoint=(0.9, 0.8), deaf=(0.85, 0.8))
+    reasons = fight_check.judge_hunt(report, classes)
+    assert any(reason.startswith("H5:") for reason in reasons["hunt"])
+    # The gate outranks the bars: an unmeasurable probe fails nothing else.
+    report = _hunt_report(classes, script=(0.5, 0.7), random=(0.4, 0.1))
+    reasons = fight_check.judge_hunt(report, classes)
+    assert list(reasons) == ["hunt"] and "does not beat" in reasons["hunt"][0]
+    # A stage-1 report with no hunt rows is unmeasured, per class.
+    report = _hunt_report(classes)
+    for cell in report["classes"].values():
+        del cell["hunt"]
+    reasons = fight_check.judge_hunt(report, classes)
+    assert set(reasons) == set(classes)
+    assert all("not measured on the hunt probe" in r[0] for r in reasons.values())
+
+
+def test_a_stage_1_release_needs_the_hunt_bars(tmp_path):
+    """The release gate refuses a stage-1 model whose hunt rows fail or are
+    missing, and releases one whose numbers pass."""
+    pytest.importorskip("torch", reason="needs the 'train' extra: uv sync --extra train")
+    from deepquake import fight_check, monster, monster_env, ppo
+
+    ppo.seed_everything(77)
+    classes = ["monster_army", "monster_dog"]
+    model = ppo.ActorCritic(
+        monster.MONSTER_OBS_DIM, monster_env.MONSTER_ACTION_NVEC, hidden=8, n_types=2
+    )
+    run = tmp_path / "hunt"
+    run.mkdir()
+    ppo.save_checkpoint(run / "checkpoint.pt", model, None, {"monsters": classes, "stage": 1})
+    models = tmp_path / "models"
+
+    _write_fight_check(run, classes, found_model=0.75, found_script=0.70)
+    with pytest.raises(SystemExit, match="H1"):
+        fight_check.require_passing_report(run / "checkpoint.pt", classes)
+
+    _write_fight_check(run, classes[:1])
+    with pytest.raises(SystemExit, match="not measured on the hunt probe"):
+        fight_check.require_passing_report(run / "checkpoint.pt", classes)
+
+    _write_fight_check(run, classes)
+    assert fight_check.require_passing_report(run / "checkpoint.pt", classes) or True
+    assert release_model.release_model(run, models, "hunt").is_file()
+
+
 def test_the_bars_options_are_checked_before_anything_is_measured(monkeypatch):
     """--bars takes no checkpoint and no stage the spec has no probe for; --classes goes with it."""
     import sys
@@ -268,7 +406,7 @@ def test_the_bars_options_are_checked_before_anything_is_measured(monkeypatch):
     assert run() == 2  # neither a checkpoint nor --bars
     assert run("--bars", "0", "some.pt") == 2
     assert run("some.pt", "--classes", "monster_army") == 2
-    assert run("--bars", "1") == 2  # no stage of the spec adds a probe there yet
+    assert run("--bars", "2") == 2  # no stage of the spec adds a probe there yet
     assert fight_check.probes_up_to(0) == ("sight",)
     # Every roster class has at least one probe map, and the Scrag's are the
     # maintainer's choice on #75 (e3m6 probe, e2m4 fallback).

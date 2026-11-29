@@ -406,6 +406,74 @@ def test_monster_list_covers_every_type_in_one_run():
         train_monster.monster_list({"monsters": ["monster_zombie"]})
 
 
+def test_stage_1_config_settings_are_parsed_and_validated():
+    """A stage-1 run's [[tasks]], [hearing] and [reward_terms] become the
+    env's episode shape, and mistakes fail at config time (retrain spec
+    part 1-code)."""
+    from deepquake import train_monster
+
+    config = {
+        "stage": 1,
+        "reward": "staged",
+        "tasks": [
+            {
+                "name": "hunt",
+                "weight": 2.0,
+                "placement": "hidden",
+                "min_distance": 400.0,
+                "max_distance": 900.0,
+                "timeout_steps": 720,
+                "opponents": ["camper", "noisy_shooter"],
+                "start_health": [0.8, 1.0],
+                "armed": True,
+            },
+            {"name": "fight", "placement": "sight", "classes": ["monster_army"]},
+        ],
+        "hearing": {
+            "on_probability": 0.85,
+            "range_min": 400.0,
+            "range_max": 1600.0,
+            "player_noises_probability": 0.25,
+            "run_chances": [0.0, 1.0],
+        },
+        "reward_terms": {"approach": 1.0, "kill": 3.0, "death": -3.0},
+    }
+    tasks = train_monster.stage_tasks(config)
+    assert [t.name for t in tasks] == ["hunt", "fight"]
+    assert tasks[0].opponents == ("camper", "noisy_shooter")
+    assert tasks[0].armed and tasks[0].start_health == (0.8, 1.0)
+    hearing = train_monster.stage_hearing(config)
+    assert hearing.on_probability == 0.85 and hearing.run_chances == (0.0, 1.0)
+    stage, staged = train_monster.validate_stage(config)
+    assert stage == 1
+    assert staged["gamma"] == 0.99 and staged["approach_min_health"] == 0.0
+    assert staged["reward_terms"]["death"] == -3.0
+    assert staged["hearing"] == hearing and staged["tasks"] == tasks
+
+    # Unknown keys and terms are refused, naming the culprit.
+    with pytest.raises(ValueError, match="task hunt: unknown keys"):
+        train_monster.stage_tasks({**config, "tasks": [{**config["tasks"][0], "health": 1.0}]})
+    with pytest.raises(ValueError, match="hearing: unknown keys"):
+        train_monster.stage_hearing({**config, "hearing": {**config["hearing"], "ears": 1.0}})
+    with pytest.raises(ValueError, match="unknown staged reward terms"):
+        train_monster.stage_reward_terms({**config, "reward_terms": {"cheese": 1.0}})
+    # Stage 1 demands the staged reward and tasks; stage 0 needs neither.
+    with pytest.raises(ValueError, match="reward_terms only apply"):
+        train_monster.validate_stage({**config, "reward": "sparse"})
+    no_terms = {k: v for k, v in config.items() if k != "reward_terms"}
+    with pytest.raises(ValueError, match="staged reward"):
+        train_monster.validate_stage({**no_terms, "reward": "sparse"})
+    with pytest.raises(ValueError, match="list at least one"):
+        train_monster.validate_stage({k: v for k, v in config.items() if k != "tasks"})
+    with pytest.raises(ValueError, match="stage must be 0 or 1"):
+        train_monster.validate_stage({**config, "stage": 2})
+    stage0 = {k: v for k, v in config.items() if k not in ("tasks", "reward_terms", "stage")}
+    assert train_monster.validate_stage(stage0) == (0, train_monster.staged_env_kwargs(stage0))
+    # deaf and sampled hearing are opposites, at config time.
+    with pytest.raises(ValueError, match="opposites"):
+        train_monster.validate_stage({**stage0, "deaf": True, "hearing": config["hearing"]})
+
+
 def test_the_trainer_warm_starts_and_refuses_a_missing_source(tmp_path):
     torch = pytest.importorskip("torch", reason="needs the 'train' extra: uv sync --extra train")
     from deepquake import monster, monster_env, ppo, train_monster
