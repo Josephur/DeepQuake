@@ -924,7 +924,7 @@ env = monster_env.MonsterEnv(
     timeout_steps=int(task.timeout_steps), min_distance=task.min_distance,
     max_distance=task.max_distance, skills=(2,),
 )
-script = fight_check.HuntScript()
+script = fight_check.HuntScript(env)
 hashes = []
 usable = 0
 for task_seeds in monster_env.make_tasks(env, 300, 2026):

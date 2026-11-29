@@ -219,49 +219,118 @@ def _client_in_sight(hook: sim.HookObservation | None) -> sim.HookVisible | None
 
 
 class HuntScript:
-    """The stage-1 scripted hunt (RETRAIN_SPEC Stage 1) as a policy object,
-    reading only the observation vector: attack a visible player, else chase
-    the heard noise, else chase the last seen place, else stand and wait.
+    """The stage-1 scripted hunt (RETRAIN_SPEC Stage 1) as a policy object.
 
-    When a wall blocks the beeline, it slides in one direction until the
-    wall clears. A memoryless turn re-beelined into the wall every second
-    decision and never cleared a corner: the #77 smoke measured a found rate
-    of zero for the script and fifteen for random, which is backwards.
+    Like the sight probe's reference it reads simulator state - it is the
+    bar a model is measured against, not a competitor with fair senses -
+    while the model itself stays observation-only. It hears through the
+    hook's heard-noise record, then walks the map's graph route toward the
+    noise. The first cut chased the noise's straight-line direction and slid
+    at walls; a random wanderer found the hidden player more often on every
+    one of the twenty measured class-map pairs, which is exactly what the
+    gate exists to make impossible.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self, env: monster_env.MonsterEnv, links: set[tuple[int, int]] | None = None
+    ) -> None:
+        self.env = env
         self.slide = 0
+        self._adj: dict[int, list[int]] = {}
+        self._parents: dict[int, dict[int, int]] = {}
+        pairs = links or set()
+        # One-way links are drop-downs: the explorer fell, and the engine
+        # refuses to walk a monster off a ledge that tall, so the route
+        # uses only links walkable in both directions.
+        for a, b in pairs:
+            if (b, a) in pairs:
+                self._adj.setdefault(int(a), []).append(int(b))
+                self._adj.setdefault(int(b), []).append(int(a))
 
     def reset(self) -> None:
         self.slide = 0
 
-    def __call__(self, obs: np.ndarray) -> np.ndarray:
-        base = 2 * len(nav.RAY_PITCHES) * nav.RAY_YAWS
+    def _next_hop(self, k: int, j: int) -> int | None:
+        """The first step of the walked route from node k to node j, over
+        the graph's links, or None when they do not connect."""
+        parents = self._parents.get(k)
+        if parents is None:
+            parents = {k: k}
+            frontier = [k]
+            while frontier:
+                next_frontier = []
+                for node in frontier:
+                    for out in self._adj.get(node, ()):
+                        if out not in parents:
+                            parents[out] = node
+                            next_frontier.append(out)
+                frontier = next_frontier
+            self._parents[k] = parents
+        if j not in parents or j == k:
+            return None
+        node = j
+        while parents[node] != k:
+            node = parents[node]
+        return node
 
+    def _route_target(self, monster_pos, target) -> np.ndarray:
+        """The next place to walk toward: onto the graph, along its walked
+        links one hop at a time, then straight at the target once close."""
+        points = self.env.points
+        walk = self.env.path_distance
+        if points is None or walk is None:
+            return np.asarray(target, dtype=np.float32)  # no graph: beeline
+        monster_arr = np.asarray(monster_pos, dtype=np.float32)
+        target_arr = np.asarray(target, dtype=np.float32)
+        flat = math.hypot(target[0] - monster_pos[0], target[1] - monster_pos[1])
+        if flat < 128.0 and abs(target[2] - monster_pos[2]) < 64.0:
+            return target_arr  # close enough to beeline
+        k = int(np.argmin(np.linalg.norm(points - monster_arr, axis=1)))
+        j = int(np.argmin(np.linalg.norm(points - target_arr, axis=1)))
+        if float(np.linalg.norm(points[k] - monster_arr)) > 24.0:
+            return points[k]  # get onto the node before hopping along it
+        hop = self._next_hop(k, j)
+        if hop is None:
+            return points[j]  # no walked route: head for the target's point
+        return points[hop]
+
+    def __call__(self, obs: np.ndarray) -> np.ndarray:
         def turn_toward(forward: float, left: float) -> int:
             wanted = math.degrees(math.atan2(left, forward))
             return int(np.argmin([abs(wanted - step) for step in monster_env.MONSTER_TURN_DEGREES]))
 
-        # The target blocks are four channels each (monster.py's
-        # _target_channels): unit forward, unit left, height, then distance.
-        if obs[base + 11] == 1:  # the enemy is visible: charge and attack
-            turn = turn_toward(obs[base + 7], obs[base + 8])
-            forward = 2 if obs[base + 10] * 1024.0 > 120.0 else 1
+        base = 2 * len(nav.RAY_PITCHES) * nav.RAY_YAWS
+        env = self.env
+        hook = env._hook_obs
+        client = _client_in_sight(hook)
+        entity = env._monster_entity()
+        if client is not None and entity is not None:
+            # The enemy is in sight: charge and attack, like the sight probe.
+            bearing = math.degrees(math.atan2(client.relative[1], client.relative[0]))
+            wanted = (bearing - env.monster_yaw + 180.0) % 360.0 - 180.0
+            turn = int(np.argmin([abs(wanted - step) for step in monster_env.MONSTER_TURN_DEGREES]))
+            forward = 2 if client.distance > 120.0 else 1
             return np.array([forward, 1, turn, 1])
-        chase = None
-        if obs[base + 28] == 1 and obs[base + 26] * 1024.0 > 64.0:  # a heard noise
-            chase = (obs[base + 23], obs[base + 24])
-        elif obs[base + 18] == 1 and obs[base + 16] * 1024.0 > 64.0:  # the last seen place
-            chase = (obs[base + 13], obs[base + 14])
-        if chase is None:
+        target = None
+        if hook is not None and getattr(hook, "heard_relative", None) is not None:
+            target = tuple(np.asarray(entity.origin) + np.asarray(hook.heard_relative))
+        elif obs[base + 18] == 1 and env.observer._last_seen is not None:
+            target = env.observer._last_seen
+        if target is None:
             self.slide = 0
             return np.array([1, 1, 3, 0])
+        goal = self._route_target(entity.origin, target)
+        forward_x, forward_y = goal[0] - entity.origin[0], goal[1] - entity.origin[1]
         wall = obs[0] < 0.1  # a wall within 77 units straight ahead
         if wall:
             self.slide = 10  # keep sliding for ten decisions before re-beelining
         elif self.slide > 0:
             self.slide -= 1
-        turn = 6 if self.slide > 0 else turn_toward(*chase)
+        if self.slide > 0:
+            return np.array([2, 1, 6, 0])  # slide around the wall, one direction
+        wanted = math.degrees(math.atan2(forward_y, forward_x))
+        offset = (wanted - env.monster_yaw + 180.0) % 360.0 - 180.0
+        turn = int(np.argmin([abs(offset - step) for step in monster_env.MONSTER_TURN_DEGREES]))
         return np.array([2, 1, turn, 0])
 
 
@@ -325,7 +394,7 @@ def run_class(
             return np.array([1, 1, monster_env.MONSTER_TURN_DEGREES.index(0.0), 0])
 
     if brain == "script":
-        policy = HuntScript()
+        policy = HuntScript(env, env_graph.links)
 
     if brain == "random":
         rng = np.random.default_rng(SEED)
