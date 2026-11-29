@@ -101,11 +101,15 @@ HEARING_KEYS = (
 
 
 def stage_tasks(config: dict) -> list[monster_env.TaskSpec] | None:
-    """A config's ``[[tasks]]`` entries as TaskSpec objects; None when it
-    lists none (stage 0's single episode shape)."""
+    """A config's tasks as TaskSpec objects; None when it lists none (stage
+    0's single episode shape). Both spellings work: the spec's named tables
+    (``[tasks.hunt]``, the key is the name) and a ``[[tasks]]`` array whose
+    entries carry ``name``."""
     entries = config.get("tasks")
     if not entries:
         return None
+    if isinstance(entries, dict):
+        entries = [dict(entry, name=name) for name, entry in entries.items()]
     tasks = []
     for entry in entries:
         name = entry.get("name", "?")
@@ -167,7 +171,9 @@ def staged_env_kwargs(config: dict) -> dict:
         "hearing": hearing,
         "deaf": deaf,
         "reward_terms": stage_reward_terms(config),
-        "gamma": float(config.get("gamma", 0.99)),
+        # The reward's discount follows the learner's gamma ([ppo].gamma in
+        # the spec's configs), which itself defaults to 0.99.
+        "gamma": float(config.get("gamma", config.get("ppo", {}).get("gamma", 0.99))),
         "approach_min_health": float(config.get("approach_min_health", 0.0)),
     }
 
@@ -291,6 +297,7 @@ def make_env(config: dict, seed: int, index: int) -> monster_env.MonsterEnv:
         min_distance=float(config.get("min_distance", 200.0)),
         max_distance=float(config.get("max_distance", 600.0)),
         reward=reward,
+        others_passive=bool(config.get("others_passive", False)),
         skills=tuple(int(s) for s in config.get("skills", [2])),
         styles=styles if styles is not None else monster_env.DEFAULT_STYLE,
         brain="policy",

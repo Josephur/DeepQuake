@@ -472,6 +472,18 @@ def test_stage_1_config_settings_are_parsed_and_validated():
     # deaf and sampled hearing are opposites, at config time.
     with pytest.raises(ValueError, match="opposites"):
         train_monster.validate_stage({**stage0, "deaf": True, "hearing": config["hearing"]})
+    # The spec's spelling: named task tables ([tasks.hunt]) take the name
+    # from the key, and the reward's gamma follows [ppo].gamma.
+    spec_form = {
+        "stage": 1,
+        "reward": "staged",
+        "tasks": {"hunt": {"placement": "hidden", "min_distance": 300.0, "max_distance": 1200.0}},
+        "ppo": {"gamma": 0.97},
+    }
+    stage, staged = train_monster.validate_stage(spec_form)
+    assert stage == 1 and staged["tasks"][0].name == "hunt"
+    assert staged["tasks"][0].opponents == ("shooter",)
+    assert staged["gamma"] == 0.97
 
 
 def test_the_trainer_warm_starts_and_refuses_a_missing_source(tmp_path):

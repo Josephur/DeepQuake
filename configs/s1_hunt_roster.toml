@@ -1,0 +1,67 @@
+# Stage 1b of docs/RETRAIN_SPEC.md: the whole roster hunts by sound,
+# warm-started from the Grunt's stage 1a checkpoint.
+#   uv run python -m deepquake.train_monster configs/s1_hunt_roster.toml
+name = "s1_hunt_roster"
+stage = 1
+monsters = [
+  "monster_army", "monster_dog", "monster_enforcer", "monster_ogre",
+  "monster_hell_knight", "monster_shalrath", "monster_knight",
+  "monster_demon1", "monster_shambler", "monster_wizard",
+]
+init_from = "runs/s1_hunt_grunt/checkpoint.pt"
+# Every type's head starts from the Grunt's, the only trained one; the
+# Scrag (monster_wizard) too, because part 0C passed (#70).
+init_head_from = { monster_dog = "monster_army", monster_enforcer = "monster_army", monster_ogre = "monster_army", monster_hell_knight = "monster_army", monster_shalrath = "monster_army", monster_knight = "monster_army", monster_demon1 = "monster_army", monster_shambler = "monster_army", monster_wizard = "monster_army" }
+# roster11's training maps without e1m8, where the level itself hurts the
+# player, plus e3m5, the Scrag's part 0C training map.
+maps = [
+  "e1m1", "e2m1", "e4m1", "e1m2", "e2m2", "e4m2", "e2m3", "e2m5", "e4m5",
+  "e2m6", "e4m6", "e4m7", "e1m4", "e4m3", "e4m4", "e1m6", "e2m7", "e3m4",
+  "e3m5",
+]
+held_out = ["e3m1", "e3m2", "e3m6", "e4m8", "e1m5", "e2m4", "e1m3"]
+envs = 19
+skills = [0, 1, 2, 3]
+# Style has no reward term: train it fixed at the client's dq_style default.
+styles = [{ style = [0.5, 0.5, 0.5] }]
+others_passive = true
+reward = "staged"
+seed = 0
+total_steps = 30_000_000
+device = "3090"
+checkpoint_every = 25
+
+[tasks.hunt]
+weight = 1.0
+placement = "hidden"
+min_distance = 300.0
+max_distance = 1200.0
+timeout_steps = 720
+opponents = ["camper", "camper", "noisy_shooter"]
+start_health = [1.0, 1.0]
+armed = false
+
+[hearing]
+on_probability = 0.85
+range_min = 400.0
+range_max = 1600.0
+player_noises_probability = 0.25
+run_chances = [0.0, 0.25, 0.5, 0.75, 1.0]
+
+[reward_terms]
+kill = 1.0
+death = -1.0
+damage = 1.0
+approach = 1.0
+
+[ppo]
+steps_per_env = 256
+epochs = 4
+minibatches = 4
+learning_rate = 3e-4
+gamma = 0.99
+gae_lambda = 0.95
+clip = 0.2
+entropy_coef = 0.01
+hidden = 256
+bptt = 32
