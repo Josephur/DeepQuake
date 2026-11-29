@@ -631,12 +631,20 @@ def _bars_table(report: dict, classes: list[str]) -> None:
                 print(f"  {name} ({probe}): {reason}")
 
 
-def measure_bars(stage: int, classes: list[str], jobs: int) -> dict:
+def measure_bars(
+    stage: int, classes: list[str], jobs: int, maps: dict[str, str] | None = None
+) -> dict:
     """The bar brains on every probe up to ``stage``, for each class on its
-    first listed map: what a checkpoint of that stage will be measured
-    against. The sight probe plays the reference, random and idle; the hunt
-    probe adds the script."""
+    first listed map (``maps`` overrides a class's map, for surveying the
+    fallbacks): what a checkpoint of that stage will be measured against.
+    The sight probe plays the reference, random and idle; the hunt probe
+    adds the script."""
     hunt = "hunt" in probes_up_to(stage)
+    maps = maps or {}
+
+    def probe_map(name: str) -> str:
+        return maps.get(name) or CLASS_MAPS[name][0]
+
     # Each probe's anchor brain plus the two controls: the sight probe is
     # anchored by the reference (the sight script), the hunt probe by the
     # hunt script (whose gate also needs the random row, and whose
@@ -654,7 +662,7 @@ def measure_bars(stage: int, classes: list[str], jobs: int) -> dict:
             (name, probe, brain): pool.submit(
                 run_class,
                 name,
-                CLASS_MAPS[name][0],
+                probe_map(name),
                 "",
                 brain,
                 task=hunt_task() if probe == "hunt" else None,
@@ -668,7 +676,7 @@ def measure_bars(stage: int, classes: list[str], jobs: int) -> dict:
         random = measured[(name, "sight", "random")]
         idle = measured[(name, "sight", "idle")]
         cell = {
-            "map": CLASS_MAPS[name][0],
+            "map": probe_map(name),
             "sight": {
                 "reference": reference,
                 "random": random,
@@ -726,6 +734,13 @@ def main() -> None:
     parser.add_argument(
         "--classes", nargs="+", metavar="NAME", help="with --bars: the classes to measure"
     )
+    parser.add_argument(
+        "--map",
+        nargs="+",
+        metavar="CLASS=MAP",
+        help="with --bars: measure a class on this map instead of its first "
+        "listed one, to survey a fallback",
+    )
     args = parser.parse_args()
     if args.bars is None and args.checkpoint is None:
         parser.error("give a checkpoint, or --bars STAGE")
@@ -741,7 +756,13 @@ def main() -> None:
         unknown = [name for name in classes if name not in CLASS_MAPS]
         if unknown:
             raise SystemExit(f"no probe map is listed for {unknown}: add it to CLASS_MAPS")
-        report = measure_bars(args.bars, classes, args.jobs)
+        maps = {}
+        for entry in args.map or []:
+            name, _, map_name = entry.partition("=")
+            if name not in CLASS_MAPS or not map_name:
+                raise SystemExit(f"--map {entry}: expected CLASS=MAP with a listed class")
+            maps[name] = map_name
+        report = measure_bars(args.bars, classes, args.jobs, maps)
         _bars_table(report, classes)
         out_path = Path("runs/fight_bars") / f"stage{args.bars}.json"
         out_path.parent.mkdir(parents=True, exist_ok=True)
