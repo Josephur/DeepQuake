@@ -176,7 +176,9 @@ static float parse_float(const char **cursor)
 }
 
 /* Read "<model>.nvec": a line of ACTION_NVEC integers, optionally a line
- * of turn degrees. Without the sidecar the Grunt layout is assumed. */
+ * of turn degrees. Without the sidecar the Grunt layout is assumed. The
+ * file is parsed line by line: a whitespace-skipping number scan would
+ * read the turn degrees as action heads (#74). */
 static void read_layout(dq_model *model)
 {
     char layout[DQ_MAX_PATH + 8];
@@ -184,11 +186,21 @@ static void read_layout(dq_model *model)
     FILE *f = fopen(layout, "r");
     if (!f)
         return;
-    int count = 0;
-    while (count < 8 && fscanf(f, " %d", &model->nvec[count]) == 1)
-        count++, model->nvec_count = count;
     char line[256];
-    if (fgets(line, sizeof(line), f) && fgets(line, sizeof(line), f)) {
+    if (fgets(line, sizeof(line), f)) {
+        const char *cursor = line;
+        int count = 0;
+        while (count < 8) {
+            char *end;
+            long value = strtol(cursor, &end, 10);
+            if (end == cursor)
+                break;
+            model->nvec[count++] = (int)value;
+            cursor = end;
+            model->nvec_count = count;
+        }
+    }
+    if (fgets(line, sizeof(line), f)) {
         const char *cursor = line;
         int got = 0;
         while (got < 8) {
