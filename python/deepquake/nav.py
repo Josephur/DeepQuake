@@ -798,6 +798,10 @@ class NavEnv:
         # seed, so the graph builds from a fixed one. Every process then
         # agrees on the pool of starts and goals, whatever its episode seed.
         graph_seed = hash_name(map_name) & 0x7FFFFFFF
+        # The walked links between points (``from``, ``to``), one-way where
+        # the walk fell further down than it could climb. The explore fills
+        # them; a cached graph reads them back.
+        self.links: set[tuple[int, int]] = set()
 
         def load_fresh() -> None:
             sim.load_map(self.map_name, skill=self.skill, seed=graph_seed)
@@ -822,10 +826,6 @@ class NavEnv:
         self.yaw = 0.0
         self.steps = 0
         self.remaining = 0.0  # estimated walking distance still to go
-        # The walked links between points (``from``, ``to``), one-way where
-        # the walk fell further down than it could climb. The explore fills
-        # them; a cached graph reads them back.
-        self.links: set[tuple[int, int]] = set()
 
     def _explore(self, load_fresh: Callable[[], None]) -> None:
         """Build the walk graph: sets ``points``, ``path_distance`` and ``links``."""

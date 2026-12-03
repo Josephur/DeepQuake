@@ -144,16 +144,21 @@ def test_the_approach_term_follows_the_walk_graph():
 
 def test_the_approach_term_stops_when_the_path_is_unknown():
     env = _seeded(_env(reward_terms={"approach": 1.0}), monster_health=60.0, phi=-0.2)
-    # A position far from every graph point: the path is unknown, and the
-    # potential keeps its last value - the spec's literal wording, so the
-    # term pays gamma*phi - phi = (gamma-1)*phi, a sliver of 0.002 here.
-    # Worth knowing: standing where the graph cannot measure pays a sliver.
+    # A position far from every graph point: the path is unknown. The term
+    # is exactly 0 (spec: "0 when path is unknown") and the potential keeps
+    # its last value...
     before = env._phi
     reward = env._staged_reward(
         0.0, 0.0, False, False, (5000.0, 5000.0, 0.0), (6000.0, 5000.0, 0.0), False, 0.0
     )
-    assert reward == pytest.approx(0.99 * -0.2 + 0.2)
+    assert reward == 0.0
     assert env._phi == before
+    # ...so the next known position pays for the whole gap at once: from the
+    # remembered -0.2 to the player itself (path 0, phi 0).
+    reward = env._staged_reward(
+        0.0, 0.0, False, False, (200.0, 0.0, 0.0), (200.0, 0.0, 0.0), False, 0.0
+    )
+    assert reward == pytest.approx(0.99 * 0.0 + 0.2)
 
 
 def test_the_approach_term_honours_the_health_floor():
@@ -242,32 +247,53 @@ def test_a_hunt_task_draws_its_own_placement_and_opponents():
         _env(deaf=True, hearing=me.HearingSampling(0.85, 400.0, 1600.0, 0.25, (0.0, 1.0)))
 
 
-def test_scheduled_fire_is_aimed_at_the_floor():
-    """The scheduled shot is the episode's noise, and it must wake nothing:
-    any channel-1 client sound is that noise, so the fire goes down and the
-    pellets stop in the ground instead of in a map monster. A woken monster
-    still attacks a notarget player (it sets its enemy on damage, sight
-    notwithstanding), which poisoned the #77 bars smoke - an idle monster
-    "killed" the standing player in 28% of hunt tasks on e1m1."""
-    opponent = me._Opponent(me.PlayerOpponent("camper"), seed=1)
-    opponent.reset()
+def test_the_new_opponents_follow_the_spec_table():
+    """The spec's opponents table, exactly (RETRAIN_SPEC, "Opponents")."""
+    near = _monster(origin=(200.0, 400.0, 0.0))  # inside sight distance, dead ahead
+    far = _monster(origin=(200.0, 2000.0, 0.0))  # out of sight
     state = _player(origin=(200.0, 0.0, 0.0), yaw=90.0)  # facing the monster
-    enemy = _monster(origin=(200.0, 400.0, 0.0))  # inside sight distance
     distances = np.full((2, 24), 1000.0, dtype=np.float32)
     kinds = np.zeros((2, 24), dtype=np.uint8)
-    quiet = opponent.act(state, enemy, distances, kinds, 5, 720)
-    assert quiet[4] == 0  # not due yet
-    shot = opponent.act(state, enemy, distances, kinds, 12, 720)
-    assert shot[4] == 1  # the scheduled shot
-    assert shot[5] == 0  # PITCH_DEGREES[0]: ten degrees down, to -45
-    assert list(shot[:3]) == list(quiet[:3])  # never moves or turns
-    held = opponent.act(state, enemy, distances, kinds, 13, 720)
-    assert held[4] == 0 and held[5] == 0  # the aim holds while quiet
+    still = list(me.STILL_ACTION)
 
+    # camper: never moves or turns; one shot at decision 12 and then every
+    # 36-60 decisions; otherwise STILL_ACTION.
+    camper = me._Opponent(me.PlayerOpponent("camper"), seed=1)
+    camper.reset()
+    assert list(camper.act(state, near, distances, kinds, 11, 720)) == still
+    shot = camper.act(state, near, distances, kinds, 12, 720)
+    assert shot[4] == 1 and list(shot[:4]) == still[:4] and shot[5] == still[5]
+    later = [s for s in range(13, 80) if camper.act(state, near, distances, kinds, s, 720)[4]]
+    assert len(later) == 1 and 36 <= later[0] - 12 <= 60  # one decision long, on the gap
+    camper.reset()
+    assert camper.act(state, near, distances, kinds, 12, 720)[4] == 1  # the first shot again
+
+    # noisy_shooter: shooter_policy, plus a shot on the camper's schedule
+    # while the monster is not visible.
+    noisy = me._Opponent(me.PlayerOpponent("noisy_shooter"), seed=1)
+    noisy.reset()
+    assert noisy.act(state, far, distances, kinds, 11, 720)[4] == 0
+    assert noisy.act(state, far, distances, kinds, 12, 720)[4] == 1
+    assert noisy.act(state, far, distances, kinds, 13, 720)[4] == 0
+    assert noisy.act(state, near, distances, kinds, 5, 720)[4] == 1  # aimed fire when visible
+
+    # turret: while visible, turns and fires as shooter_policy does, with
+    # forward and strafe held at 1; while not visible, holds its facing.
     turret = me._Opponent(me.PlayerOpponent("turret"), seed=1)
     turret.reset()
-    aimed = turret.act(state, enemy, distances, kinds, 5, 720)
-    assert aimed[4] == 1 and aimed[5] == 1  # aimed fire flies level
+    aimed = turret.act(state, near, distances, kinds, 5, 720)
+    assert list(aimed) == [1, 1, 3, 0, 1, 1]  # dead ahead: no turn, level, firing
+    for step in (5, 12, 13, 48):
+        assert list(turret.act(state, far, distances, kinds, step, 720)) == still
+
+    # watcher: the turret, plus exactly one shot at decision 12.
+    watcher = me._Opponent(me.PlayerOpponent("watcher"), seed=1)
+    watcher.reset()
+    assert list(watcher.act(state, far, distances, kinds, 11, 720)) == still
+    assert watcher.act(state, far, distances, kinds, 12, 720)[4] == 1
+    for step in range(13, 80):
+        assert list(watcher.act(state, far, distances, kinds, step, 720)) == still
+    assert list(watcher.act(state, near, distances, kinds, 5, 720)) == [1, 1, 3, 0, 1, 1]
 
 
 def test_points_need_their_path_distances():

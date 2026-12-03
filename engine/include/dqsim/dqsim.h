@@ -275,6 +275,22 @@ DQSIM_API int dqsim_set_policy_hook(int entity_index, dqsim_hook_callback callba
 DQSIM_API int dqsim_clear_policy_hook(void);
 
 /*
+ * Make every monster of the current level other than the nominated one(s)
+ * unable to take damage, and return how many were made so. They still
+ * stand, pace about and block movement as before, but nothing can hurt
+ * them, so nothing can make them angry: QuakeC's T_Damage gives a hurt
+ * monster its attacker as enemy without consulting notarget, so one stray
+ * pellet - a scripted opponent firing blind, or the driven monster's own
+ * miss - wakes a map monster on the player, or starts a fight between
+ * monsters. With the player's notarget this is what makes the other
+ * monsters of an episode bystanders. A map load restores the game's
+ * defaults, so call it after nominating, on every level. It relies on the
+ * stock meaning of takedamage, hence DQSIM_ERROR when no map is loaded or
+ * its progs.dat is not the stock one.
+ */
+DQSIM_API int dqsim_others_take_no_damage(void);
+
+/*
  * Whether the progs.dat loaded for the current level is the stock id1 one
  * (#37): 1 if it is byte-identical to the progs.dat found under id1 at
  * dqsim_init (identity is the file length plus a hash of the whole file;

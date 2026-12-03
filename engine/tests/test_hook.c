@@ -441,6 +441,128 @@ static int driven_start(const char *map, const char *classname, int *index)
     return 0;
 }
 
+/* The position of entity `index` in the array dqsim_get_entities filled, or
+ * -1: free entity numbers are skipped, so position and index differ. */
+static int position_of(const dqsim_entity *entities, int count, int index)
+{
+    for (int i = 0; i < count; i++)
+        if (entities[i].index == index)
+            return i;
+    return -1;
+}
+
+/* Load e1m1 with the player unable to see or be hurt by anything (notarget,
+ * god, the shotgun with all its ammo), and return the entity number of the
+ * first live Grunt. */
+static int bystander_setup(void)
+{
+    static dqsim_entity entities[2048];
+    const dqsim_action idle = {0};
+    dqsim_action give = {.impulse = 9}, shotgun = {.impulse = 2};
+
+    CHECK(dqsim_load_map("e1m1", 2, 23) == DQSIM_OK, "load e1m1");
+    CHECK(dqsim_client_command("notarget") == DQSIM_OK, "notarget");
+    CHECK(dqsim_client_command("god") == DQSIM_OK, "god");
+    CHECK(dqsim_step_repeat(&give, 2) == DQSIM_OK, "all weapons and ammo");
+    CHECK(dqsim_step_repeat(&shotgun, 2) == DQSIM_OK, "the shotgun selected");
+    CHECK(dqsim_step_repeat(&idle, 2) == DQSIM_OK, "settle");
+    int count = dqsim_get_entities(entities, 2048);
+    CHECK(count > 0, "get entities");
+    for (int i = 0; i < count; i++)
+        if (strcmp(entities[i].classname, "monster_army") == 0 && entities[i].health > 0.0f)
+            return entities[i].index;
+    return -1;
+}
+
+/* Stand 130 units from entity `index` along yaw k * 15 degrees, facing it,
+ * and fire one shell. Returns 1 when the spot was taken and the shell was
+ * fired; `health_after` is then the entity's health. */
+static int stand_and_shoot(int index, int k, float *health_after)
+{
+    static dqsim_entity entities[2048];
+    dqsim_player_state player;
+    const dqsim_action idle = {0};
+    dqsim_action fire = {.buttons = 1}; /* BUTTON_ATTACK */
+    int count = dqsim_get_entities(entities, 2048);
+    int at = position_of(entities, count, index);
+
+    if (at < 0 || !place_player_ahead(entities[at].origin, (float)(k * 15), 130.0f))
+        return 0;
+    if (dqsim_step_repeat(&idle, 24) != DQSIM_OK || dqsim_get_player(&player) != DQSIM_OK)
+        return 0;
+    if (flat_distance(player.origin, entities[at].origin) > 160.0f)
+        return 0;
+    if (dqsim_step_repeat(&fire, 8) != DQSIM_OK || dqsim_step_repeat(&idle, 30) != DQSIM_OK)
+        return 0;
+    count = dqsim_get_entities(entities, 2048);
+    at = position_of(entities, count, index);
+    *health_after = at >= 0 ? entities[at].health : -1.0f;
+    return 1;
+}
+
+/* Other monsters cannot be hurt, so nothing can make them angry (#78).
+ * QuakeC's T_Damage gives a hurt monster its attacker as enemy without
+ * consulting notarget: a player's stray shot woke a map monster on the
+ * standing player. The control shows a shot hurting a map Grunt; with
+ * dqsim_others_take_no_damage the same shot at the same Grunt leaves its
+ * health and the player's alone; and the nominated monster, the exception,
+ * takes the same damage. */
+static int others_bystanders(void)
+{
+    static dqsim_entity entities[2048];
+    dqsim_player_state player;
+    const dqsim_action idle = {0};
+    int grunt, other_monster = -1, count, yaw_k = -1, monsters = 0;
+    float after = -1.0f;
+
+    /* The control: find a direction from which one shell reaches the Grunt. */
+    grunt = bystander_setup();
+    CHECK(grunt >= 0, "no Grunt on e1m1");
+    for (int k = 0; k < 24 && yaw_k < 0; k++)
+        if (stand_and_shoot(grunt, k, &after) && after < 30.0f) /* a skill-2 Grunt has 30 */
+            yaw_k = k;
+    CHECK(yaw_k >= 0, "no direction put the player's shell into the Grunt");
+
+    /* The same load and the same shot, with the Grunt one of the others. */
+    grunt = bystander_setup();
+    count = dqsim_get_entities(entities, 2048);
+    int grunt_at = position_of(entities, count, grunt);
+    for (int i = 0; i < count; i++) {
+        if (!(entities[i].flags & 32) || entities[i].health <= 0.0f) /* FL_MONSTER */
+            continue;
+        monsters++;
+        if (strcmp(entities[i].classname, "monster_army") == 0 && entities[i].index != grunt &&
+            other_monster < 0 &&
+            flat_distance(entities[i].origin, entities[grunt_at].origin) > 500.0f)
+            other_monster = entities[i].index;
+    }
+    CHECK(other_monster >= 0, "no second Grunt far from the first");
+    CHECK(dqsim_set_policy_hook(other_monster, frozen_policy, NULL) == DQSIM_OK, "nominate: %s",
+          dqsim_last_error());
+    CHECK(dqsim_others_take_no_damage() == monsters - 1, "made untouchable: %s",
+          dqsim_last_error());
+    CHECK(dqsim_others_take_no_damage() == monsters - 1, "a second call changed the count");
+    CHECK(stand_and_shoot(grunt, yaw_k, &after), "the control's firing position failed");
+    CHECK(dqsim_step_repeat(&idle, 180) == DQSIM_OK, "three seconds");
+    count = dqsim_get_entities(entities, 2048);
+    grunt_at = position_of(entities, count, grunt);
+    CHECK(entities[grunt_at].health == 30.0f, "the shell hurt the map Grunt (%.0f)",
+          entities[grunt_at].health);
+    CHECK(dqsim_get_player(&player) == DQSIM_OK, "player");
+    CHECK(player.health == 100.0f, "a map monster attacked the player (health %.0f)",
+          player.health);
+
+    /* The nominated monster is the exception: the same shell hurts it. */
+    grunt = bystander_setup();
+    CHECK(dqsim_set_policy_hook(grunt, frozen_policy, NULL) == DQSIM_OK, "nominate: %s",
+          dqsim_last_error());
+    CHECK(dqsim_others_take_no_damage() == monsters - 1, "made untouchable: %s",
+          dqsim_last_error());
+    CHECK(stand_and_shoot(grunt, yaw_k, &after), "the control's firing position failed");
+    CHECK(after < 30.0f, "the shell did not hurt the nominated Grunt (%.0f)", after);
+    return 0;
+}
+
 /* The dog runs forward when the policy says so, and turns to the facing the
  * policy asks for. */
 static int dog_drive(void)
@@ -3440,7 +3562,7 @@ static int scrag_tests(void)
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: test_hook <gamedata-dir> [scrag]\n");
+        fprintf(stderr, "usage: test_hook <gamedata-dir> [scrag|others]\n");
         return 77;
     }
     char pak[1024];
@@ -3460,6 +3582,8 @@ int main(int argc, char **argv)
      * suite takes about ten minutes, and these are iterated on alone. */
     if (argc >= 3 && strcmp(argv[2], "scrag") == 0)
         return scrag_tests();
+    if (argc >= 3 && strcmp(argv[2], "others") == 0)
+        return others_bystanders();
 
     uint64_t first = scenario();
     if (!first)
@@ -3489,6 +3613,7 @@ int main(int argc, char **argv)
         movement_continuity() || shown_facing() || body_speed() ||
         hearing_gunfire() || hearing_range() || hearing_switch() ||
         hearing_explosion() || hearing_cries() || hearing_player_noises() ||
+        others_bystanders() ||
         investigate_pace() || alert_pace_seeded() || hearing_snapshot_replay() ||
         class_speeds() ||
         melee_needs_reach("e1m1", "monster_dog", 350.0f, 48, 59) ||

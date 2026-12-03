@@ -70,6 +70,10 @@ int dq_brain_hook_count(void);
 /* Whether this entity already holds a slot. */
 int dq_brain_hook_is_nominated(int entity_index);
 
+/* Give every live monster that is not nominated takedamage 0 (DAMAGE_NO in
+ * defs.qc). Returns how many were changed; the caller checks the state. */
+int dq_brain_others_take_no_damage(void);
+
 /* Client extension point: called once per QuakeC execution while no
  * monster is nominated, so the client can nominate (and so lazily load
  * its model) from its own code. The simulator never sets it. */

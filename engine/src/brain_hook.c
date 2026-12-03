@@ -1753,3 +1753,19 @@ int dq_brain_hook_is_nominated(int entity_index)
             return 1;
     return 0;
 }
+
+int dq_brain_others_take_no_damage(void)
+{
+    int count = 0;
+
+    for (int i = 1; i < sv.num_edicts; i++) {
+        edict_t *ent = EDICT_NUM(i);
+        if (ent->free || dq_brain_hook_is_nominated(i))
+            continue;
+        if (strncmp(PR_GetString(ent->v.classname), "monster_", 8) != 0)
+            continue;
+        ent->v.takedamage = 0; /* DAMAGE_NO: T_Damage returns before the anger */
+        count++;
+    }
+    return count;
+}

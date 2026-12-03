@@ -582,6 +582,11 @@ line.
   (hurt while hidden, cooling down while exposed, damage out of the
   player's view). Each stage's `fight_check` probe measures a model against
   reference, random and scripted brains before it can be released.
+  `others_passive` keeps the level's other monsters out of an episode: they
+  neither see the player (`notarget`) nor can be hurt
+  (`dqsim_others_take_no_damage`), because QuakeC's damage code gives a hurt
+  monster its attacker as an enemy without a `notarget` check — one stray
+  shell from a scripted opponent was enough to turn them on the player.
 - Curriculum: empty rooms, then real maps; single monster, then groups.
 - Checkpoints are ordinary PyTorch files, which load on CUDA or CPU
   regardless of where they were trained. For the client they will be

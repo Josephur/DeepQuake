@@ -924,7 +924,7 @@ env = monster_env.MonsterEnv(
     timeout_steps=int(task.timeout_steps), min_distance=task.min_distance,
     max_distance=task.max_distance, skills=(2,),
 )
-script = fight_check.HuntScript(env)
+script = fight_check.hunt_reference_action
 hashes = []
 usable = 0
 for task_seeds in monster_env.make_tasks(env, 300, 2026):
@@ -935,7 +935,6 @@ for task_seeds in monster_env.make_tasks(env, 300, 2026):
     except RuntimeError:
         continue  # no hidden start in this draw: the probe takes the next
     usable += 1
-    script.reset()
     while True:
         result = env.step(script(obs))
         obs = result.obs
@@ -1063,3 +1062,66 @@ def test_the_facing_is_not_turned_back_after_an_attack():
     assert out["started"], "the Grunt never attacked the standing player"
     assert out["in_sight"] > 0
     assert out["facing_ok"] >= 0.9 * out["in_sight"]
+
+
+PASSIVE_LEVEL = """
+import json
+import numpy as np
+from deepquake import fight_check, monster_env, sim
+
+calls = []
+real = sim.others_take_no_damage
+sim.others_take_no_damage = lambda: (calls.append(1), real())[1]
+
+sim.init()
+task = fight_check.hunt_task()
+env = monster_env.MonsterEnv(
+    "e1m1", seed=fight_check.SEED, monster="monster_army",
+    opponent=monster_env.PlayerOpponent("camper"), skills=(fight_check.SKILL,),
+    placement="hidden", others_passive=True, tasks=(task,),
+)
+still = np.array([1, 1, monster_env.MONSTER_TURN_DEGREES.index(0.0), 0])
+rows = []
+for task_seeds in monster_env.make_tasks(env, fight_check.TASK_POOL * 12, fight_check.SEED):
+    if len(rows) == 12:
+        break
+    try:
+        env.set_task(*task_seeds, task=task)
+    except RuntimeError:
+        continue
+    others = [
+        e for e in sim.entities()
+        if e.classname.startswith("monster_") and e.index != env.monster_index
+    ]
+    while True:
+        result = env.step(still)
+        if result.done:
+            break
+    rows.append({
+        "others": sum(e.health > 0 for e in others),
+        "hp": float(sim.player().health),
+        "kill": bool(result.success),
+    })
+print(json.dumps({"calls": len(calls), "rows": rows}))
+"""
+
+
+@pytest.mark.gamedata
+def test_passive_others_cannot_be_angry_at_the_player():
+    """``others_passive`` leaves nothing that can turn a level on the player.
+
+    A hurt QuakeC monster takes its attacker as its enemy without a
+    ``notarget`` check, so the camper's blind shells were waking map
+    monsters: with the driven Grunt standing idle, they killed the standing
+    player in 4 of 20 hunt episodes on e1m1 (3 of 20 on e2m1), and the
+    probe read that as the monster's doing. Monsters that cannot be hurt
+    cannot be angered. Here the player must come to no harm in any episode
+    while the driven monster idles.
+    """
+    require_gamedata()
+    out = run_in_subprocess(PASSIVE_LEVEL, timeout=900)
+    assert len(out["rows"]) == 12
+    assert out["calls"] == 12, "the environment must make the others untouchable every episode"
+    assert all(row["others"] > 0 for row in out["rows"]), "e1m1 always stocks other monsters"
+    assert [row["hp"] for row in out["rows"]] == [100.0] * 12
+    assert not any(row["kill"] for row in out["rows"])

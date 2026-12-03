@@ -72,9 +72,6 @@ DEFAULT_STYLE = (0.5, 0.5, 0.5)
 #: stages' additions): a config's ``[reward_terms]`` names these with their
 #: coefficients. ``exposed_cooling`` counts only on tasks named ``cover``.
 STAGED_TERMS = ("kill", "death", "damage", "approach", "hidden_hurt", "exposed_cooling", "flank")
-#: The player opponents that fire on the camper's schedule (decision 12,
-#: then every 36-60) rather than at sight.
-SCHEDULED_FIRE_KINDS = ("camper", "noisy_shooter", "turret", "watcher")
 #: The player action that does nothing: no move, no turn, no jump, no fire.
 STILL_ACTION = np.array(
     [1, 1, combat.TURN_DEGREES.index(0.0), 0, 0, combat.PITCH_DEGREES.index(0.0)]
@@ -167,33 +164,29 @@ class _Opponent:
         if self.spec.kind == "random":
             return np.array([int(self.rng.integers(n)) for n in combat.ACTION_NVEC])
         if self.spec.kind == "camper":
-            # Never moves or turns; fires on the schedule only. The fire is
-            # aimed at the floor: any channel-1 client sound is the noise the
-            # monster hunts, while the pellets stop in the ground, so no map
-            # monster takes a hit and wakes - a woken monster still attacks a
-            # notarget player, which poisons the episode (found in the #77
-            # bars smoke: an idle monster "killed" in 28% of hunt tasks).
+            # Spec: never moves or turns; fires one shot at decision 12 and
+            # then every N decisions; otherwise STILL_ACTION.
             action = STILL_ACTION.copy()
             action[4] = int(self._scheduled_fire(steps))
-            action[5] = 0  # ten degrees down a decision, clamped at -45
             return action
         if self.spec.kind in ("shooter", "noisy_shooter"):
             action = combat.shooter_policy(obs)
             if self.spec.kind == "noisy_shooter" and not visible and self._scheduled_fire(steps):
                 action = action.copy()
                 action[4] = 1  # a shot into the dark, on the camper's schedule
-                action[5] = 0  # ... aimed at the floor like the camper's
             return action
         if self.spec.kind in ("turret", "watcher"):
             if not visible:
-                # Holds its facing; the watcher fires once at decision 12
-                # even into the dark, aimed at the floor like the camper's.
-                fire = int(self.spec.kind == "watcher" and self._scheduled_fire(steps))
-                return np.array([1, 1, combat.TURN_DEGREES.index(0.0), 0, fire, 0])
-            action = combat.shooter_policy(obs)
-            # Turns and fires, never moves; the pitch stays level (index 1),
-            # so the aimed shots fly at the monster's height.
-            return np.array([1, 1, int(action[2]), 0, 1, 1])
+                # Holds its facing; the watcher fires exactly one shot, at
+                # decision 12.
+                fire = int(self.spec.kind == "watcher" and steps == 12)
+                return np.array([1, 1, combat.TURN_DEGREES.index(0.0), 0, fire, 1])
+            # Turns and fires exactly as shooter_policy does, with forward
+            # and strafe held at 1 (none).
+            action = combat.shooter_policy(obs).copy()
+            action[0] = 1
+            action[1] = 1
+            return action
         return self._trained(obs)
 
 
@@ -349,10 +342,11 @@ class MonsterEnv:
         #: task is to find the fight. ``sight`` starts the fight: the player
         #: is put where the monster can see it (#65).
         self.placement = placement
-        #: Keep the level's other monsters out of it (``notarget``): they
-        #: neither chase nor shoot, so every point of damage the player takes
-        #: is the driven monster's. The hooked monster is unaffected: it sees
-        #: through the hook's own line-of-sight report.
+        #: Keep the level's other monsters out of it: they neither chase
+        #: nor shoot (``notarget``), and nothing can hurt them into anger
+        #: (``sim.others_take_no_damage``), so every point of damage the
+        #: player takes is the driven monster's. The hooked monster is
+        #: unaffected: it sees through the hook's own line-of-sight report.
         self.others_passive = others_passive
         self.rng = np.random.default_rng(seed)
         # The walk graph is a property of the map; building it needs the
@@ -479,22 +473,6 @@ class MonsterEnv:
             & (distances <= self._task.max_distance)
             & (height < 48.0)
         )
-        if self.path_distance is not None and len(self.path_distance):
-            # Band the surviving candidates by walking distance on the graph,
-            # not by straight line. Monsters cannot open Quake's doors, and
-            # the graph carries no points behind the doors that start closed,
-            # so a walking-distance band is one the monster can actually
-            # walk: a straight-line band drew tasks in the next room, behind
-            # a door nothing on foot could ever open (the #77 smoke watched
-            # the hunt script slide against one for a whole minute).
-            monster_point = int(
-                np.argmin(np.linalg.norm(self.points - np.asarray(enemy.origin)[None, :], axis=1))
-            )
-            walk = self.path_distance[monster_point]
-            candidates = candidates[
-                (walk[candidates] >= self._task.min_distance)
-                & (walk[candidates] <= self._task.max_distance)
-            ]
         # Lifts: the graph adds a point on every platform's top face, and a
         # player standing there triggers the lift, which carries them into
         # whatever is below; a player standing anywhere in the lift's travel
@@ -546,15 +524,12 @@ class MonsterEnv:
             for e in static
             if e.classname.startswith(("item_", "weapon_", "artifact_"))
         ]
-        # Map monsters near the start: the scheduled fire is aimed at the
-        # floor, but its spread still reaches a body standing within about
-        # fifty units of the player - and one damaged monster wakes whatever
-        # it likes (damage sets a monster's enemy without consulting
-        # notarget, and its sighting then cascades through the sight-entity
-        # shortcut, which has no notarget check either; the #77 smoke traced
-        # a pellet into a grunt 35 units away waking five more monsters).
-        # One hundred horizontal units is past where the pellets meet the
-        # floor.
+        # Map monsters near the start: a body beside the player stands
+        # between it and the driven monster, soaks up its shots and shoves
+        # the player about when it paces. (Until the others were made
+        # untouchable, the blind shot's spread also woke a body this close,
+        # and it woke the rest; see ``others_passive``.) One hundred
+        # horizontal units is past where the pellets spread.
         monsters = [
             (float(e.origin[0]), float(e.origin[1]), float(e.origin[2]))
             for e in static
@@ -658,6 +633,13 @@ class MonsterEnv:
             if in_beam:
                 continue
             self.player_yaw = yaw
+            if self.opponent.spec.kind == "watcher":
+                # Spec: its starting facing points at the monster's start.
+                now = sim.player().origin
+                self.player_yaw = (
+                    math.degrees(math.atan2(enemy.origin[1] - now[1], enemy.origin[0] - now[0]))
+                    % 360.0
+                )
             self.player_pitch = 0.0
             return
         raise RuntimeError(f"no {self.placement} start for the monster task")
@@ -692,12 +674,6 @@ class MonsterEnv:
                     "a start_health range other than [1.0, 1.0] needs the monster-health "
                     "setter, which retrain spec part 2-code adds"
                 )
-            if self.opponent.spec.kind in SCHEDULED_FIRE_KINDS:
-                # The scheduled shot is the episode's noise, and the
-                # spawn's 25 shells run dry part-way through a 720-decision
-                # episode (heard for 194 of 720 decisions in the #77 smoke).
-                # Impulse 9 tops the ammo up without changing the weapon.
-                sim.step(impulse=9, repeat=2)
         self.steps = 0
         self._hook_obs = None
         self._held = None
@@ -707,6 +683,13 @@ class MonsterEnv:
         self.skill = skill
         if self.brain == "policy":
             sim.set_policy_hook(self.monster_index, self._hook_policy)
+            if self.others_passive:
+                # notarget keeps the other monsters from seeing the player.
+                # Being untouchable keeps anything from making them angry (a
+                # scripted opponent's blind shell, the driven monster's own
+                # miss), which notarget does not: hurt monsters turn on
+                # whoever hit them.
+                sim.others_take_no_damage()
         self._prev_player_health = sim.player().health
         self._prev_monster_health = max(self._monster_entity().health, 0.0)
         self._start_health_value = max(self._monster_entity().health, 1e-6)
@@ -929,11 +912,13 @@ class MonsterEnv:
             reward += terms["damage"] * (dealt / 100.0 - taken / start)
         if terms.get("approach") and health_fraction >= self.approach_min_health:
             phi_next = self._potential(monster_pos, player_pos)
-            if phi_next is None:
-                phi_next = self._phi  # unknown: the potential keeps its last value
-            if phi_next is not None and self._phi is not None:
-                reward += terms["approach"] * (self.gamma * phi_next - self._phi)
-            self._phi = phi_next
+            if phi_next is not None:
+                if self._phi is not None:
+                    reward += terms["approach"] * (self.gamma * phi_next - self._phi)
+                self._phi = phi_next
+            # An unknown path (either party off the graph, or no route) pays
+            # nothing, and phi keeps its last value: the next known position
+            # then pays for the whole gap (spec: "0 when path is unknown").
         if terms.get("hidden_hurt") and health_fraction < 0.5 and not player_sees_monster:
             reward += terms["hidden_hurt"]
         if terms.get("exposed_cooling") and self._task.name == "cover" and player_sees_monster:

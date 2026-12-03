@@ -296,6 +296,8 @@ def _load() -> ctypes.CDLL:
         ctypes.c_void_p,
     ]
     lib.dqsim_clear_policy_hook.argtypes = []
+    lib.dqsim_others_take_no_damage.restype = ctypes.c_int
+    lib.dqsim_others_take_no_damage.argtypes = []
     lib.dqsim_shutdown.restype = None
     lib.dqsim_shutdown.argtypes = []
     return lib
@@ -571,6 +573,22 @@ def clear_policy_hook() -> None:
     """Remove every policy nomination. Stock AI decides again."""
     _check(_load().dqsim_clear_policy_hook())
     _hook_trampolines.clear()
+
+
+def others_take_no_damage() -> int:
+    """Make every monster but the nominated one(s) unable to take damage.
+
+    QuakeC's damage code gives a hurt monster its attacker as its enemy
+    without consulting ``notarget``, so one stray shell - a scripted
+    opponent firing blind, the driven monster's own miss - woke a map
+    monster on the player. An untouchable monster cannot be made angry; it
+    still stands, paces about and blocks movement as before. Returns how
+    many monsters were made untouchable. Lasts until the next map load, so
+    call it after nominating, on every level.
+    """
+    count = _load().dqsim_others_take_no_damage()
+    _check(min(count, 0))
+    return count
 
 
 def entities() -> list[Entity]:
