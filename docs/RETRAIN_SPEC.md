@@ -866,6 +866,7 @@ A config's training episodes are drawn from **tasks**. New dataclass
 | `start_health` | `[lo, hi]`: the monster's health is set to a uniform fraction of `start_health` in that range at episode start (`[1.0, 1.0]` = untouched) |
 | `armed` | the player starts with `impulse 9` then `impulse 2` (all weapons and ammo, shotgun selected) |
 | `classes` | optional: the classes this task may be drawn for |
+| `monster_reachable` | `false` by default; `true` keeps only the player starts the driven monster can walk to (Stage 1, "Where the player hides"; amended 2026-12-03, #78) |
 
 `MonsterEnv` gains `tasks: Sequence[TaskSpec] | None = None`. When `None`, a
 single task is built from the existing arguments, so the sight probe and the
@@ -875,7 +876,8 @@ then a task among those whose `classes` allow it, by weight, then an opponent.
 
 `MonsterEnv` also gains `path_distance: np.ndarray | None` next to `points`
 (both from `nav.NavEnv(map_name, seed=seed)` when not given). Callers that pass
-`points` must pass `path_distance` too.
+`points` must pass `path_distance` too. (Amended 2026-12-03, #78: it also takes
+the graph's `links`, `NavEnv.links`, which a `monster_reachable` task needs.)
 
 ### Opponents
 
@@ -979,10 +981,32 @@ shared machinery above and this stage's probe; `1-train` (labels `task`,
 - Task `hunt`: placement `hidden` (line of sight broken), 300-1200 units,
   timeout 720 decisions (60 s), opponents `camper`, `camper`,
   `noisy_shooter` (so two thirds of episodes are campers), full health, not
-  armed.
+  armed, and `monster_reachable = true` ("Where the player hides" below;
+  amended 2026-12-03, #78).
 - `others_passive = true`, so no other monster's kill or damage is counted.
 - Training starts **from scratch** (no `init_from`): the old checkpoints have
   another layout.
+
+### Where the player hides (amended 2026-12-03, #78)
+
+The player hides only where the driven monster can walk. A walking Quake
+monster neither steps off a ledge (`sv_move.c`'s `SV_movestep` refuses a drop
+deeper than 18 units, and a refused move does not slide) nor opens a door by
+touch (`door_touch` answers the player), so on a map of several floors the
+plain hidden band puts most starts beyond its reach: of 245 hidden starts
+drawn on e1m1, 40 were walkable. No brain finds a player it cannot reach,
+and on the plain band the script found 2% of players against random's 16%.
+
+"Walkable" is decided on the walk graph. The monster's own point is the
+graph point nearest it within 128 units that is level with it to within 18
+units (a point on another floor is not its own). A start is walkable when
+the walk graph joins it to that point by links whose ends differ in height
+by at most 18 units and whose straight way, grown by a standing hull, crosses
+no door brush (`func_door`, `func_wall`, `func_button`) where the level
+starts. The rule is the same for a flyer: under the hook no driven body
+changes height. A monster standing on no point of its own makes the episode
+unusable. The flat band, the broken line of sight and every placement check
+of part 0E still apply.
 
 ### Hearing settings sampled in training
 
@@ -1011,6 +1035,28 @@ to a, where a = `degrees(atan2(left, forward))` of a unit-vector pair.
    as step 2, toward `obs[109:111]`.
 4. Else `[1, 1, 3, 0]` (stand still and wait).
 
+### The navigator (`HuntNavigator`, new in `fight_check.py`; amended 2026-12-03, #78)
+
+The gate needs proof that the task can be done, and the script cannot give
+it: it stops at the first ledge or wall, and on the plan's hidden band it
+found the player in 2% of tasks against random's 16%. The navigator is that
+proof. Unlike the script it reads simulator state, as the sight probe's
+reference does: where the monster stands, where the noise was
+(`heard_relative`), and the walkable links of "Where the player hides"). It
+walks the shortest walkable route to the noise's point (when the noise is
+out of reach, to the reachable point nearest it), making for its own point
+first when it stands more than 48 units from it. A route point within 24
+units counts as passed and the route is planned on from it. It goes
+straight at a target within 128 units and 64 of its own height, turns 30
+degrees out of the way for three decisions after twelve decisions of trying
+to walk that moved it under 8 units (the other way each time), and circles
+at 15 degrees a decision where it arrives within 24 units without a sight
+line. With the player in sight it closes in and attacks, as the script's
+step 1.
+
+It is never a bar for the model, which sees none of what it reads: the bars
+H1, H3 and H4 name the script.
+
 ### The probe `hunt`
 
 | Setting | Value |
@@ -1021,15 +1067,17 @@ to a, where a = `degrees(atan2(left, forward))` of a unit-vector pair.
 | Hearing | defaults for skill 2 (on, 1000 units, player noises off, run chance 0.5) |
 | Tasks | `EPISODES_HUNT = 40` usable tasks per class (proposed), `TASK_POOL` 10, `SEED` 2026, skill 2 |
 | Time limit | 720 decisions (60 s) (proposed) |
-| Brains | `checkpoint`, `script` (`hunt_reference_action`), `random`, `idle`, `deaf` (the checkpoint with `MonsterEnv(deaf=True)`) |
+| Brains | `checkpoint`, `script` (`hunt_reference_action`), `navigator` (`HuntNavigator`, added 2026-12-03, #78), `random`, `idle`, `deaf` (the checkpoint with `MonsterEnv(deaf=True)`) |
 | Measured per brain | `found_rate`: share of tasks in which the hook's `visible` list held the live player at some decision; `kill_rate`; median decisions to first sight over found tasks |
 
 "Aggregate" means the mean over the measured classes.
 
 **Gate, from the bars measurement before training:** aggregate
-`found_rate(script) - found_rate(random) >= 0.15`, and aggregate
-`found_rate(script) <= 0.80` (room for the model to beat it). Otherwise stop
-and ask.
+`found_rate(navigator) - found_rate(random) >= 0.15` (the task can be done: a
+hunter that reads the map finds the player well beyond chance), and aggregate
+`found_rate(script) <= 0.80` (room for the model to beat the bar). Otherwise
+stop and ask. (Amended 2026-12-03, #78: the edge was the script's, which
+cannot show the task can be done.)
 
 **Pass bars (proposed):**
 
@@ -1044,9 +1092,10 @@ and ask.
 
 ### Changes to `fight_check.py` allowed in Stage 1
 
-`hunt_reference_action`; the `hunt` probe with the constants above
-(`EPISODES_HUNT`, its distances and time limit); the `script` and `deaf`
-brains; `judge_hunt` with bars H1-H5; `REPORT_VERSION` = 3. Unit tests in
+`hunt_reference_action`; `HuntNavigator`; the `hunt` probe with the
+constants above (`EPISODES_HUNT`, its distances and time limit); the
+`script`, `navigator` and `deaf` brains; `judge_hunt` with bars H1-H5;
+`REPORT_VERSION` = 3. Unit tests in
 `test_release.py`: `judge_hunt` fails a model equal to the script, fails a
 model equal to random, fails when the gate fails (unmeasured), and passes
 numbers that clear every bar.
@@ -1088,6 +1137,7 @@ timeout_steps = 720
 opponents = ["camper", "camper", "noisy_shooter"]
 start_health = [1.0, 1.0]
 armed = false
+monster_reachable = true
 
 [hearing]
 on_probability = 0.85
@@ -1262,6 +1312,7 @@ timeout_steps = 720
 opponents = ["camper", "camper", "noisy_shooter"]
 start_health = [1.0, 1.0]
 armed = false
+monster_reachable = true
 
 [tasks.retreat]
 weight = 0.5

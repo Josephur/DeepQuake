@@ -1,0 +1,57 @@
+# Stage 1a of docs/RETRAIN_SPEC.md: hunting by sound, the Grunt alone.
+#   uv run python -m deepquake.train_monster configs/s1_hunt_grunt.toml
+name = "s1_hunt_grunt_smoke"
+stage = 1
+monsters = ["monster_army"]
+# The id1 maps that stock monster_army at skill 2 (measured 2026-11-19:
+# e1m1 34, e1m2 16, e2m1 13, e3m1 35, e4m1 31); e3m1 is held out (#35).
+maps = ["e1m1", "e1m2", "e2m1", "e4m1"]
+held_out = ["e3m1"]
+envs = 18
+skills = [0, 1, 2, 3]
+# Style has no reward term: train it fixed at the client's dq_style default.
+styles = [{ style = [0.5, 0.5, 0.5] }]
+others_passive = true
+reward = "staged"
+seed = 0
+total_steps = 10_000_000
+device = "3090"
+checkpoint_every = 25
+
+[tasks.hunt]
+weight = 1.0
+placement = "hidden"
+min_distance = 300.0
+max_distance = 1200.0
+timeout_steps = 720
+opponents = ["camper", "camper", "noisy_shooter"]
+# The player hides only where the monster can walk (#78): a walking monster
+# neither steps off a ledge nor opens a door.
+monster_reachable = true
+start_health = [1.0, 1.0]
+armed = false
+
+[hearing]
+on_probability = 0.85
+range_min = 400.0
+range_max = 1600.0
+player_noises_probability = 0.25
+run_chances = [0.0, 0.25, 0.5, 0.75, 1.0]
+
+[reward_terms]
+kill = 1.0
+death = -1.0
+damage = 1.0
+approach = 1.0
+
+[ppo]
+steps_per_env = 256
+epochs = 4
+minibatches = 4
+learning_rate = 3e-4
+gamma = 0.99
+gae_lambda = 0.95
+clip = 0.2
+entropy_coef = 0.01
+hidden = 256
+bptt = 32

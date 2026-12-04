@@ -452,6 +452,16 @@ int dqsim_clear_policy_hook(void)
     return DQSIM_OK;
 }
 
+int dqsim_others_take_no_damage(void)
+{
+    DQ_ENTER();
+    if (!sv.active)
+        return fail("dqsim_others_take_no_damage: no map is loaded");
+    if (!dq_brain_progs_is_stock())
+        return fail("dqsim_others_take_no_damage: the loaded progs.dat is not the stock one");
+    return dq_brain_others_take_no_damage();
+}
+
 /* Separate from dqsim_get_entities so no local lives across its setjmp. */
 static int copy_entities(dqsim_entity *out, int max)
 {

@@ -1,6 +1,7 @@
 """Staging and installing a released model (#45, #48): the manifest is the
 contract the download tool verifies, so both sides are tested here."""
 
+import copy
 import hashlib
 import importlib.util
 import io
@@ -64,10 +65,12 @@ def _write_fight_check(
     idle_damage=0.0,
     found_model=0.9,
     found_script=0.7,
+    found_navigator=0.75,
     found_random=0.2,
     found_deaf=0.5,
     hunt_kill_model=0.8,
     hunt_kill_script=0.7,
+    hunt_kill_navigator=0.6,
 ):
     """A fight-check report for ``run``'s checkpoint with the given numbers.
 
@@ -105,6 +108,7 @@ def _write_fight_check(
                 "found_rate": found_model,
             },
             "script": {**found, "kill_rate": hunt_kill_script, "found_rate": found_script},
+            "navigator": {**found, "kill_rate": hunt_kill_navigator, "found_rate": found_navigator},
             "random": {**found, "kill_rate": 0.1, "found_rate": found_random},
             "idle": {**found, "kill_rate": 0.0, "damage_rate": 0.0, "found_rate": 0.0},
             "deaf": {**found, "kill_rate": 0.5, "found_rate": found_deaf},
@@ -276,18 +280,70 @@ def test_the_idle_control_unmeasures_a_map_the_level_fights_on(tmp_path):
         fight_check.require_passing_report(run / "checkpoint.pt", ["monster_army"])
 
 
-def test_the_hunt_gate_unmeasures_a_probe_the_script_cannot_anchor():
-    """The hunt probe needs a script that finds the hidden player more often
-    than random but not always; either miss is unmeasured, not failed."""
+def test_the_hunt_gate_needs_a_hunter_that_beats_random():
+    """The hunt probe needs proof that its task can be done: a hunter that
+    reads the map (the navigator) must find the hidden player more often than
+    random. And the script the bars name (the bee-line) must not already
+    find the player too often for a model to beat it by H1's margin. Either
+    miss is unmeasured, not failed."""
     from deepquake import fight_check
 
     assert fight_check.HUNT_GATE_SCRIPT_EDGE == 0.15
     assert fight_check.HUNT_GATE_SCRIPT_CEILING == 0.80
-    assert fight_check.hunt_gate_reasons(0.70, 0.20) == []
-    edge = fight_check.hunt_gate_reasons(0.50, 0.40)
-    assert len(edge) == 1 and "does not beat" in edge[0] and "unmeasured" in edge[0]
-    ceiling = fight_check.hunt_gate_reasons(0.85, 0.20)
+    assert fight_check.hunt_gate_reasons(0.70, 0.20, 0.10) == []
+    # The bee-line finding nothing is no objection: it is the bar, not the proof.
+    assert fight_check.hunt_gate_reasons(0.70, 0.20, 0.0) == []
+    edge = fight_check.hunt_gate_reasons(0.50, 0.40, 0.10)
+    assert len(edge) == 1 and "navigator" in edge[0] and "does not beat" in edge[0]
+    assert "unmeasured" in edge[0]
+    ceiling = fight_check.hunt_gate_reasons(0.70, 0.20, 0.85)
     assert len(ceiling) == 1 and "already finds" in ceiling[0] and "unmeasured" in ceiling[0]
+
+
+def test_the_hunt_script_is_the_specs_bee_line():
+    """`hunt_reference_action` is the bar every model is measured against, so
+    it is exactly the spec's four steps (RETRAIN_SPEC Stage 1, "The script"):
+    the observation in, one action out, no memory, no simulator state. The
+    indices are the spec's own, so a layout change that broke it fails here."""
+    import numpy as np
+
+    from deepquake import fight_check, monster, nav
+
+    def obs(**channels):
+        # Rays read 1.0 (clear to their full range) unless a case sets one.
+        vector = np.zeros(monster.MONSTER_OBS_DIM, dtype=np.float32)
+        vector[: 2 * len(nav.RAY_PITCHES) * nav.RAY_YAWS] = 1.0
+        for index, value in channels.items():
+            vector[int(index)] = value
+        return vector
+
+    act = fight_check.hunt_reference_action
+    # 1. Enemy visible: toward it, charging beyond 120 units, attacking.
+    assert list(act(obs(**{"107": 1, "103": 0.0, "104": 1.0, "106": 0.2}))) == [2, 1, 6, 1]
+    assert list(act(obs(**{"107": 1, "103": 1.0, "104": -0.14, "106": 0.1}))) == [1, 1, 2, 1]
+    # 2. A heard noise farther than 64 units: bee-line toward it.
+    assert list(act(obs(**{"124": 1, "122": 0.1, "119": 1.0, "120": 0.0}))) == [2, 1, 3, 0]
+    assert list(act(obs(**{"124": 1, "122": 0.3, "119": -0.7, "120": -0.7}))) == [2, 1, 0, 0]
+    # A wall within 77 units straight ahead: +30 degrees instead, still walking.
+    assert list(act(obs(**{"0": 0.05, "124": 1, "122": 0.1, "119": -0.7, "120": -0.7}))) == [
+        2,
+        1,
+        6,
+        0,
+    ]
+    # 3. No noise, a last seen place farther than 64 units: as step 2, toward it.
+    assert list(act(obs(**{"114": 1, "112": 0.2, "109": 0.0, "110": 1.0}))) == [2, 1, 6, 0]
+    # 4. Nothing remembered, or a remembered target within 64 units: stand and wait.
+    for vector in (
+        obs(),
+        obs(**{"124": 1, "122": 0.06, "119": 1.0}),
+        obs(**{"114": 1, "112": 0.06, "109": 1.0}),
+    ):
+        assert list(act(vector)) == [1, 1, 3, 0]
+    # The noise outranks the last seen place.
+    assert list(
+        act(obs(**{"124": 1, "122": 0.2, "119": 1.0, "114": 1, "112": 0.2, "109": 0.0, "110": 1.0}))
+    ) == [2, 1, 3, 0]
 
 
 def _hunt_report(classes, **rates):
@@ -295,10 +351,11 @@ def _hunt_report(classes, **rates):
     from deepquake import fight_check
 
     def row(found, killed):
-        return {"usable_tasks": 40, "found_rate": found, "kill_rate": killed}
+        return {"usable_tasks": 40, "found_rate": found, "kill_rate": killed, "damage_rate": 0.0}
 
     rates.setdefault("checkpoint", (0.9, 0.8))
     rates.setdefault("script", (0.7, 0.7))
+    rates.setdefault("navigator", (0.75, 0.5))
     rates.setdefault("random", (0.2, 0.1))
     rates.setdefault("idle", (0.0, 0.0))
     rates.setdefault("deaf", (0.5, 0.5))
@@ -311,13 +368,15 @@ def _hunt_report(classes, **rates):
         },
         "hunt": {
             brain: row(*rates[brain])
-            for brain in ("checkpoint", "script", "random", "idle", "deaf")
+            for brain in ("checkpoint", "script", "navigator", "random", "idle", "deaf")
         },
     }
     return {
         "version": fight_check.REPORT_VERSION,
         "stage": 1,
-        "classes": {name: dict(cell) for name in classes},
+        # A deep copy per class: a test that edits one class's rows must not
+        # edit the other's.
+        "classes": {name: copy.deepcopy(cell) for name in classes},
     }
 
 
@@ -350,9 +409,58 @@ def test_the_hunt_bars_judge_a_model():
     reasons = fight_check.judge_hunt(report, classes)
     assert any(reason.startswith("H5:") for reason in reasons["hunt"])
     # The gate outranks the bars: an unmeasurable probe fails nothing else.
-    report = _hunt_report(classes, script=(0.5, 0.7), random=(0.4, 0.1))
+    report = _hunt_report(classes, navigator=(0.5, 0.5), random=(0.4, 0.1))
     reasons = fight_check.judge_hunt(report, classes)
-    assert list(reasons) == ["hunt"] and "does not beat" in reasons["hunt"][0]
+    assert list(reasons) == ["hunt"] and "navigator" in reasons["hunt"][0]
+    assert "does not beat" in reasons["hunt"][0]
+    # A report made without the navigator cannot show the task can be done.
+    report = _hunt_report(classes)
+    del report["classes"]["monster_dog"]["hunt"]["navigator"]
+    reasons = fight_check.judge_hunt(report, classes)
+    assert list(reasons) == ["monster_dog"]
+    assert "the navigator was not played" in reasons["monster_dog"][0]
+    # The idle control applies to the hunt probe too: a level that fights a
+    # standing player unmeasures that class, whatever the model's numbers.
+    report = _hunt_report(classes, checkpoint=(1.0, 1.0))
+    report["classes"]["monster_dog"]["hunt"]["idle"]["damage_rate"] = 0.5
+    assert fight_check.judge_hunt(report, classes) == {
+        "monster_dog": [
+            "unmeasured: a monster that never moves or attacks kills the standing player in "
+            "0% of tasks and hurts it in 50% (need at most 5% and 10%), so the level is doing "
+            "the fighting on this map"
+        ]
+    }
+    # The gate is a property of the whole probe, not of one class: a class
+    # where the navigator finds nothing does not unmeasure itself. The gate
+    # is judged on the aggregate (0.375 against 0.20 here) and passes, and
+    # every bar clears: model 0.75 found, 0.75 killed; deaf 0.50.
+    report = _hunt_report(classes, checkpoint=(1.0, 0.5), script=(0.8, 0.4), random=(0.2, 0.1))
+    report["classes"]["monster_dog"]["hunt"]["navigator"]["found_rate"] = 0.0
+    assert fight_check.judge_hunt(report, classes) == {}
+    # What was measured on e1m1 (#78): the bee-line finds nothing, the
+    # navigator does. The gate passes on the navigator, and the bars are the
+    # bee-line's: with the bee-line at 0, H1 asks 15% and it is H2 (30 over
+    # random) that sets the real bar, 40% here.
+    report = _hunt_report(
+        classes,
+        checkpoint=(0.4, 0.1),
+        script=(0.0, 0.0),
+        navigator=(0.55, 0.35),
+        random=(0.1, 0.025),
+        deaf=(0.1, 0.0),
+    )
+    assert fight_check.judge_hunt(report, classes) == {}
+    report = _hunt_report(
+        classes,
+        checkpoint=(0.2, 0.1),
+        script=(0.0, 0.0),
+        navigator=(0.55, 0.35),
+        random=(0.1, 0.025),
+        deaf=(0.05, 0.0),
+    )
+    reasons = fight_check.judge_hunt(report, classes)
+    assert [reason[:3] for reason in reasons["hunt"]] == ["H2:"]
+
     # A stage-1 report with no hunt rows is unmeasured, per class.
     report = _hunt_report(classes)
     for cell in report["classes"].values():

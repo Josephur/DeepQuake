@@ -121,21 +121,40 @@ def _graph_cache_path(map_name: str, skill: int) -> Path | None:
     return directory / f"{map_name}-skill{skill}-{digest.hexdigest()[:16]}.npz"
 
 
-def _read_graph(path: Path | None) -> tuple[np.ndarray, np.ndarray] | None:
+def _read_graph(path: Path | None) -> tuple[np.ndarray, np.ndarray, set[tuple[int, int]]] | None:
     if path is None or not path.is_file():
         return None
     with np.load(path) as saved:
-        return saved["points"], saved["path_distance"]
+        links: set[tuple[int, int]] = set()
+        if "link_from" in saved:
+            pairs = zip(saved["link_from"], saved["link_to"], strict=False)
+            links = {(int(a), int(b)) for a, b in pairs}
+        return saved["points"], saved["path_distance"], links
 
 
-def _write_graph(path: Path | None, points: np.ndarray, path_distance: np.ndarray) -> None:
+def _write_graph(
+    path: Path | None,
+    points: np.ndarray,
+    path_distance: np.ndarray,
+    links: set[tuple[int, int]] | None = None,
+) -> None:
     if path is None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     # Written beside the target and renamed, so a process that reads while
     # another writes sees the whole file or none of it.
     partial = path.with_name(f"{path.stem}.{os.getpid()}.tmp.npz")
-    np.savez(partial, points=points, path_distance=path_distance)
+    if links is None:
+        np.savez(partial, points=points, path_distance=path_distance)
+    else:
+        pairs = sorted(links)
+        np.savez(
+            partial,
+            points=points,
+            path_distance=path_distance,
+            link_from=np.array([a for a, _ in pairs], dtype=np.int32),
+            link_to=np.array([b for _, b in pairs], dtype=np.int32),
+        )
     os.replace(partial, path)
 
 
@@ -779,6 +798,10 @@ class NavEnv:
         # seed, so the graph builds from a fixed one. Every process then
         # agrees on the pool of starts and goals, whatever its episode seed.
         graph_seed = hash_name(map_name) & 0x7FFFFFFF
+        # The walked links between points (``from``, ``to``), one-way where
+        # the walk fell further down than it could climb. The explore fills
+        # them; a cached graph reads them back.
+        self.links: set[tuple[int, int]] = set()
 
         def load_fresh() -> None:
             sim.load_map(self.map_name, skill=self.skill, seed=graph_seed)
@@ -791,9 +814,9 @@ class NavEnv:
         cached = _read_graph(cache)
         if cached is None:
             self._explore(load_fresh)
-            _write_graph(cache, self.points, self.path_distance)
+            _write_graph(cache, self.points, self.path_distance, self.links)
         else:
-            self.points, self.path_distance = cached
+            self.points, self.path_distance, self.links = cached
         # A cached and an explored environment hand over the same simulator:
         # a fresh load, not whatever the exploration left behind.
         load_fresh()
@@ -805,7 +828,7 @@ class NavEnv:
         self.remaining = 0.0  # estimated walking distance still to go
 
     def _explore(self, load_fresh: Callable[[], None]) -> None:
-        """Build the walk graph: sets ``points`` and ``path_distance``."""
+        """Build the walk graph: sets ``points``, ``path_distance`` and ``links``."""
         map_name = self.map_name
         load_fresh()
         points, links = explore_walk_graph(map_name, load_fresh)
@@ -853,6 +876,7 @@ class NavEnv:
                 links |= {(int(i), dest_index) for i in near_zone}
         load_fresh()  # the teleports above may have moved a platform
         links |= verify_links(self.points, load_fresh, links)
+        self.links = links
         self.path_distance = path_distances(len(self.points), self.points, links)
         if len(self.points) < 10:
             raise RuntimeError(f"only {len(self.points)} standing points found on {map_name}")
