@@ -560,6 +560,25 @@ class MonsterEnv:
                 return entity
         return None
 
+    def _bodies(self, monsters: list[sim.Entity]) -> list[sim.Entity]:
+        """The level's monsters the episode may wear: those of the episode's
+        class, and for a task that needs reach only the ones standing on a
+        graph point of their own level (``_walkable_candidates`` refuses the
+        rest, so drawing one wastes the attempt: on e2m1 six of ten Grunt
+        draws stood off the graph)."""
+        candidates = [e for e in monsters if e.classname == self.monster]
+        if not candidates:
+            raise RuntimeError(f"no {self.monster} on {self.map_name}")
+        if self._task.monster_reachable:
+            placed = [e for e in candidates if self._own_point(e.origin) is not None]
+            if not placed:
+                raise RuntimeError(
+                    f"no {self.monster} on {self.map_name} stands within "
+                    f"{MONSTER_OWN_POINT_RANGE:.0f} units of a walk-graph point on its level"
+                )
+            return placed
+        return candidates
+
     def _place_player(self, enemy: sim.Entity, rng: np.random.Generator) -> None:
         """Teleport the player to a start 200-600 units from the monster.
 
@@ -801,9 +820,7 @@ class MonsterEnv:
     ) -> np.ndarray:
         if monsters is None:
             monsters = self._fresh_load(load_seed, skill)
-        candidates = [e for e in monsters if e.classname == self.monster]
-        if not candidates:
-            raise RuntimeError(f"no {self.monster} on {self.map_name}")
+        candidates = self._bodies(monsters)
         chosen = candidates[monster_choice % len(candidates)]
         self.monster_index = chosen.index
         self._place_player(chosen, np.random.default_rng(task_seed))
@@ -903,7 +920,13 @@ class MonsterEnv:
         return self._opponent_pool[kind]
 
     def reset(self) -> np.ndarray:
-        for _attempt in range(20):
+        # Most draws are unusable on some maps (a monster off the walk
+        # graph, a band with no hidden start that is dry, reachable and
+        # clear of traps: one start in five on e4m1 with the stage 1 task),
+        # and a failed reset ends a training run. Two hundred leaves that
+        # all but impossible where a start exists at all, and still gives up
+        # in seconds where none does.
+        for _attempt in range(200):
             # The level is loaded first, so the body can be chosen from the
             # classes it stocks: a level without the Enforcer (e1m1) must not
             # spend an episode failing to find one (#50).

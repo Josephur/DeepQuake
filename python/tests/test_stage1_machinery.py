@@ -403,6 +403,42 @@ def test_a_reachable_task_keeps_only_the_starts_it_can_walk_to(monkeypatch):
         env._walkable_candidates(candidates, body)
 
 
+def test_a_reachable_task_is_played_by_a_monster_that_stands_on_the_graph():
+    """For a task that needs reach, the episode's body is drawn only among
+    the monsters standing on a graph point of their own level; the others
+    could not start it. Any task without that need draws among all of them,
+    and a level with none at all is unusable either way."""
+    hunt = me.TaskSpec(name="hunt", monster_reachable=True)
+    env = _env(links={(0, 1)}, tasks=[hunt])
+
+    def body(index, origin):
+        return sim.Entity(
+            index=index,
+            classname="monster_army",
+            origin=origin,
+            absmin=(0.0, 0.0, 0.0),
+            absmax=(0.0, 0.0, 0.0),
+            health=30.0,
+            solid=2,
+            flags=sim.FL_MONSTER,
+        )
+
+    on_graph, off_graph, aloft = (
+        body(3, (10.0, 0.0, 0.0)),
+        body(4, (900.0, 900.0, 0.0)),
+        body(5, (10.0, 0.0, 200.0)),
+    )
+    dog = dataclasses.replace(body(2, (0.0, 0.0, 200.0)), classname="monster_dog")
+    level = [dog, on_graph, off_graph, aloft]  # a Dog among the Grunts
+    assert env._bodies(level) == [on_graph]
+    plain = _env(links={(0, 1)}, tasks=[me.TaskSpec(name="sight", placement="sight")])
+    assert plain._bodies(level) == [on_graph, off_graph, aloft]
+    with pytest.raises(RuntimeError, match="stands within 128 units"):
+        env._bodies([off_graph, aloft])
+    with pytest.raises(RuntimeError, match="no monster_army on e1m1"):
+        env._bodies([body(2, (0.0, 0.0, 200.0))])
+
+
 def _navigator(monkeypatch, points, links, origin, *, heard_relative=None, yaw=0.0):
     """A HuntNavigator on a synthetic graph. ``body`` stands in for the
     monster's entity (mutable: tests move it); returns (navigator, body,

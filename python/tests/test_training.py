@@ -450,6 +450,12 @@ def test_stage_1_config_settings_are_parsed_and_validated():
     assert staged["reward_terms"]["death"] == -3.0
     assert staged["hearing"] == hearing and staged["tasks"] == tasks
 
+    # Every TaskSpec field is a key: a config may set any of them (the
+    # list is the dataclass's own, so a new field cannot be refused).
+    reachable = train_monster.stage_tasks(
+        {**config, "tasks": [{"name": "hunt", "monster_reachable": True}]}
+    )
+    assert reachable[0].monster_reachable is True
     # Unknown keys and terms are refused, naming the culprit.
     with pytest.raises(ValueError, match="task hunt: unknown keys"):
         train_monster.stage_tasks({**config, "tasks": [{**config["tasks"][0], "health": 1.0}]})
@@ -644,3 +650,26 @@ def test_throughput_guard_warns_once_and_logs_recovery():
     # A first window of zero (a stalled start) is not a reference.
     message, low = train_monster.throughput_warning(500.0, 0.0, False)
     assert message is None and low is False
+
+
+@pytest.mark.parametrize("name", ["s1_hunt_grunt", "s1_hunt_roster", "s1_hunt_grunt_smoke"])
+def test_the_committed_stage_1_configs_validate(name):
+    """Every stage 1 config in the repo loads and passes the trainer's
+    validation (#78): the committed s1_hunt_grunt.toml named a task field
+    the trainer's key list did not know, and no test read the file."""
+    import tomllib
+
+    from deepquake import REPO_ROOT, monster_env, train_monster
+
+    path = REPO_ROOT / "configs" / f"{name}.toml"
+    config = tomllib.loads(path.read_text())
+    assert config["name"] == name
+    stage, staged = train_monster.validate_stage(config)
+    assert stage == 1
+    tasks = staged["tasks"]
+    assert tasks and all(isinstance(task, monster_env.TaskSpec) for task in tasks)
+    assert tasks[0].monster_reachable is True  # the player hides where the monster can walk
+    monsters = train_monster.monster_list(config)
+    maps = train_monster.map_list(config)
+    assert monsters and maps
+    assert not set(maps) & set(config.get("held_out", []))

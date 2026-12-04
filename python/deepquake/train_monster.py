@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import dataclasses
 import shutil
 import time
 import tomllib
@@ -79,18 +80,9 @@ def map_list(config: dict) -> list[str]:
     return list(maps)
 
 
-TASK_KEYS = (
-    "name",
-    "weight",
-    "placement",
-    "min_distance",
-    "max_distance",
-    "timeout_steps",
-    "opponents",
-    "start_health",
-    "armed",
-    "classes",
-)
+#: Every key a config's task table may carry: the TaskSpec's own fields, so
+#: a field added to the spec cannot be left out of a config by this list.
+TASK_KEYS = tuple(field.name for field in dataclasses.fields(monster_env.TaskSpec))
 HEARING_KEYS = (
     "on_probability",
     "range_min",
