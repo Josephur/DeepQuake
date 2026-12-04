@@ -145,6 +145,10 @@ HUNT_GATE_SCRIPT_EDGE = 0.15
 #: left for a model to beat). Either miss makes the class unmeasured, not
 #: failed: the probe cannot judge, it does not say the model is bad.
 HUNT_GATE_SCRIPT_CEILING = 0.80
+#: The navigator counts a route point as reached within this many units.
+#: Tight: a point merely nearby is often round a corner, and heading for the
+#: point after it then walks into the corner (the e1m2 Ogre trace, #78).
+HUNT_NAVIGATOR_REACH = 24.0
 
 #: A level that stocks each class, in order of preference.
 CLASS_MAPS = {
@@ -170,7 +174,11 @@ CLASS_MAPS = {
 
 def hunt_task() -> monster_env.TaskSpec:
     """The hunt probe's episode: the player hidden 400-900 units away, a
-    camper holding the ground, one minute to find and kill it."""
+    camper holding the ground, one minute to find and kill it - and
+    somewhere the monster can walk to. A walking monster neither steps off
+    a ledge nor opens a door, and on e1m1 the plain hidden band put the
+    player beyond its reach in 84% of tasks (245 drawn, 40 walkable): no
+    brain can find it there (#78)."""
     return monster_env.TaskSpec(
         name="hunt",
         weight=1.0,
@@ -179,6 +187,7 @@ def hunt_task() -> monster_env.TaskSpec:
         max_distance=HUNT_MAX_DISTANCE,
         timeout_steps=HUNT_TIMEOUT_STEPS,
         opponents=("camper",),
+        monster_reachable=True,
     )
 
 
@@ -256,6 +265,148 @@ def hunt_reference_action(obs: np.ndarray) -> np.ndarray:
     return np.array([1, 1, 3, 0])
 
 
+def _nearest_turn(offset: float) -> int:
+    return int(np.argmin([abs(offset - step) for step in monster_env.MONSTER_TURN_DEGREES]))
+
+
+class HuntNavigator:
+    """The hunt gate's hunter: a script that reads the map (#78).
+
+    The spec's bee-line stops at the first ledge or wall - a walking
+    monster neither steps off a ledge nor slides along one - and finds the
+    hidden player in next to no task, so it cannot show that hunting can be
+    done at all, which is what the gate is for. The navigator can: like the
+    sight probe's reference it reads simulator state (where it stands, where
+    the noise was, the walk graph's links its body can take) and walks the
+    shortest route to the noise, turns aside when a move stops moving it,
+    and circles where it arrives without a sight line. It is never a bar for
+    the model, which sees none of that: ``hunt_reference_action`` stays the
+    script of bars H1, H3 and H4.
+    """
+
+    def __init__(self, env: monster_env.MonsterEnv) -> None:
+        if env.points is None or not env.links:
+            raise ValueError("the navigator needs the walk graph: give the env its links")
+        self.env = env
+        self.points = env.points
+        # The links the map's monsters can take, and the same by their
+        # starting point, once the first episode has shown the level.
+        self._walkable: tuple[set[tuple[int, int]], dict[int, list[int]]] | None = None
+        self.links: set[tuple[int, int]] = set()
+        self.adjacency: dict[int, list[int]] = {}
+        self.routes: dict[int, dict[int, tuple[float, int]]] = {}
+        self.history: list[np.ndarray] = []
+        self.escape = 0
+        self.sign = 1
+
+    def reset(self) -> None:
+        """A new episode: the monster stands elsewhere, so the routes found
+        so far are void. Call it once the episode's monster is nominated."""
+        entity = self.env._monster_entity()
+        if entity is not None:
+            if self._walkable is None:
+                links = set(self.env.monster_links(entity))
+                by_start: dict[int, list[int]] = {}
+                for a, b in links:
+                    by_start.setdefault(a, []).append(b)
+                self._walkable = (links, by_start)
+            self.links, self.adjacency = self._walkable
+        self.routes = {}
+        self.history = []
+        self.escape = 0
+        self.sign = 1
+
+    def _route(self, source: int) -> dict[int, tuple[float, int]]:
+        """Every point ``source`` reaches over the walkable links, with its
+        distance and the point before it."""
+        if source not in self.routes:
+            self.routes[source] = monster_env.walk_routes(self.points, self.links, source)
+        return self.routes[source]
+
+    def _first_step(self, source: int, goal: int) -> int | None:
+        """The point after ``source`` on its shortest route to ``goal``; None
+        when ``goal`` is out of reach or is ``source`` itself."""
+        routes = self._route(source)
+        if goal not in routes or goal == source:
+            return None
+        node = goal
+        while routes[node][1] != source:
+            node = routes[node][1]
+        return node
+
+    def _heading_point(self, position, own: int, target) -> np.ndarray:
+        """Where to walk next, standing near the graph point ``own``: the
+        first point of the walkable route to ``target`` that is not already
+        within reach. Standing more than 48 units from its own point, that
+        point is the goal first. A route point within reach counts as
+        passed - the monster's own
+        point is only the nearest one, and may sit beside the route, not on
+        it - so the route is replanned from it until a point out of reach
+        appears. The target out of reach means the reachable point nearest
+        it."""
+        points = self.points
+        aside = np.linalg.norm(points[:, :2] - position[:2], axis=1)
+        if aside[own] > 48.0:
+            return points[own]  # standing well off its own point: get to it first
+        wanted = int(np.argmin(np.linalg.norm(points[:, :2] - target[:2], axis=1)))
+        routes = self._route(own)
+        if wanted not in routes:
+            reached = np.array(sorted(routes))
+            wanted = int(
+                reached[int(np.argmin(np.linalg.norm(points[reached, :2] - target[:2], axis=1)))]
+            )
+        step = self._first_step(own, wanted)
+        while step is not None and aside[step] < HUNT_NAVIGATOR_REACH:
+            own = step
+            step = self._first_step(own, wanted)
+        return points[step if step is not None else wanted]
+
+    def __call__(self, obs: np.ndarray) -> np.ndarray:
+        env = self.env
+        turn = monster_env.MONSTER_TURN_DEGREES
+        hook = env._hook_obs
+        entity = env._monster_entity()
+        if entity is None:
+            return np.array([1, 1, turn.index(0.0), 0])
+        position = np.asarray(entity.origin, dtype=float)
+        self.history.append(position[:2].copy())
+        self.history = self.history[-13:]
+        client = _client_in_sight(hook)
+        if client is not None:
+            # Seen: close in and attack, as the bee-line does.
+            bearing = math.degrees(math.atan2(client.relative[1], client.relative[0]))
+            forward = 2 if client.distance > 120.0 else 1
+            return np.array([forward, 1, _nearest_turn(bearing), 1])
+        base = 2 * len(nav.RAY_PITCHES) * nav.RAY_YAWS
+        if hook is not None and hook.heard:
+            target = position + np.asarray(hook.heard_relative, dtype=float)
+        elif obs[base + 18] == 1 and env.observer._last_seen is not None:
+            target = np.asarray(env.observer._last_seen, dtype=float)
+        else:
+            return np.array([1, 1, turn.index(0.0), 0])  # nothing to go on: wait
+        flat = float(np.linalg.norm(target[:2] - position[:2]))
+        own = env._own_point(position)
+        goal = target
+        close = flat < 128.0 and abs(target[2] - position[2]) < 64.0
+        if not close and own is not None:
+            goal = self._heading_point(position, own, target)
+        # Twelve decisions of trying to walk and hardly moving: the way is
+        # blocked (a wall at a shallow angle, a body). Turn out of it for a
+        # few decisions, the other way each time.
+        stuck = float(np.linalg.norm(self.history[-1] - self.history[0])) < 8.0
+        if self.escape == 0 and len(self.history) == 13 and stuck:
+            self.escape = 3
+            self.sign = -self.sign
+        if self.escape:
+            self.escape -= 1
+            return np.array([2, 1, turn.index(30.0 * self.sign), 0])
+        if float(np.linalg.norm(np.asarray(goal)[:2] - position[:2])) < HUNT_NAVIGATOR_REACH:
+            return np.array([2, 1, turn.index(15.0 * self.sign), 0])  # arrived unseen: circle
+        wanted = math.degrees(math.atan2(goal[1] - position[1], goal[0] - position[0]))
+        offset = (wanted - env.monster_yaw + 180.0) % 360.0 - 180.0
+        return np.array([2, 1, _nearest_turn(offset), 0])
+
+
 def reference_action(env: monster_env.MonsterEnv) -> np.ndarray:
     """The scripted reference: turn to the player, walk up, hold attack."""
     stop = np.array([1, 1, monster_env.MONSTER_TURN_DEGREES.index(0.0), 0])
@@ -282,7 +433,8 @@ def run_class(
     """One class on one map, played by ``brain``.
 
     'checkpoint', the scripted 'reference', the stage scripts ('hunt'),
-    'random' (uniform actions) or 'idle' (never moves, never attacks).
+    the map-reading 'navigator' (the hunt gate's hunter), 'random' (uniform
+    actions) or 'idle' (never moves, never attacks).
     ``task`` replaces the env's own episode shape (the hunt probe), and
     ``deaf`` silences the monster's hearing (the hunt probe's deaf column).
     """
@@ -304,6 +456,7 @@ def run_class(
         skills=(SKILL,),
         points=points,
         path_distance=env_graph.path_distance,
+        links=env_graph.links,
         placement=placement,
         others_passive=True,
         deaf=deaf,
@@ -317,6 +470,9 @@ def run_class(
 
     if brain == "script":
         policy = hunt_reference_action
+
+    if brain == "navigator":
+        policy = HuntNavigator(env)
 
     if brain == "random":
         rng = np.random.default_rng(SEED)
@@ -471,18 +627,20 @@ def hunt_row_reasons(script: dict, idle: dict) -> list[str]:
     return reasons + idle_control_reasons(idle)
 
 
-def hunt_gate_reasons(script_found: float, random_found: float) -> list[str]:
+def hunt_gate_reasons(
+    navigator_found: float, random_found: float, script_found: float
+) -> list[str]:
     """Why the hunt probe as a whole cannot measure hunting (RETRAIN_SPEC
-    Stage 1's gate, over the aggregate of the measured classes): the script
-    must beat random by the gate's edge (the probe says something about
-    hunting) and must not already find the player above the ceiling
-    (nothing left to beat)."""
+    Stage 1's gate, over the aggregate of the measured classes): a hunter
+    that reads the map must beat random by the gate's edge (the task can be
+    done at all), and the script the bars name must not already find the
+    player above the ceiling (nothing left for the model to beat)."""
     reasons = []
-    if script_found - random_found < HUNT_GATE_SCRIPT_EDGE:
+    if navigator_found - random_found < HUNT_GATE_SCRIPT_EDGE:
         reasons.append(
-            f"unmeasured: the script's found rate ({script_found:.0%}) does not beat "
-            f"random's ({random_found:.0%}) by {HUNT_GATE_SCRIPT_EDGE:.0%}, so the probe "
-            f"says nothing about hunting"
+            f"unmeasured: the navigator's found rate ({navigator_found:.0%}) does not beat "
+            f"random's ({random_found:.0%}) by {HUNT_GATE_SCRIPT_EDGE:.0%}, so even a hunter "
+            f"that reads the map cannot find the player: the task cannot be done on these maps"
         )
     elif script_found > HUNT_GATE_SCRIPT_CEILING:
         reasons.append(
@@ -508,8 +666,10 @@ def judge_hunt(report: dict, classes: list[str]) -> dict[str, list[str]]:
         row = report.get("classes", {}).get(classname, {}).get("hunt")
         if row is None or "script" not in row:
             failures[classname] = ["not measured on the hunt probe"]
-        elif "idle" not in row:
-            failures[classname] = ["unmeasured: the idle control was not played on the hunt probe"]
+        elif "idle" not in row or "navigator" not in row:
+            failures[classname] = [
+                "unmeasured: the idle control or the navigator was not played on the hunt probe"
+            ]
         else:
             reasons = hunt_row_reasons(row["script"], row["idle"])
             if reasons:
@@ -524,7 +684,7 @@ def judge_hunt(report: dict, classes: list[str]) -> dict[str, list[str]]:
     kill_model = aggregate("checkpoint", "kill_rate")
     kill_script = aggregate("script", "kill_rate")
 
-    gate = hunt_gate_reasons(found_script, found_random)
+    gate = hunt_gate_reasons(aggregate("navigator", "found_rate"), found_random, found_script)
     if gate:
         failures["hunt"] = gate
         return failures
@@ -637,11 +797,18 @@ def _bars_table(report: dict, classes: list[str]) -> None:
         )
         if "hunt" in cell:
             hunt = cell["hunt"]
-            script, rnd_h, idle_h = hunt["script"], hunt["random"], hunt["idle"]
+            script, nav_h, rnd_h, idle_h = (
+                hunt["script"],
+                hunt["navigator"],
+                hunt["random"],
+                hunt["idle"],
+            )
             print(
                 f"{'  hunt':<22} {cell['map']:<6} found: script {script['found_rate']:>4.0%} "
+                f" navigator {nav_h['found_rate']:>4.0%}"
                 f" random {rnd_h['found_rate']:>4.0%} idle {idle_h['found_rate']:>4.0%}"
-                f"  kills: script {script['kill_rate']:>4.0%} random {rnd_h['kill_rate']:>4.0%}"
+                f"  kills: script {script['kill_rate']:>4.0%} navigator {nav_h['kill_rate']:>4.0%}"
+                f" random {rnd_h['kill_rate']:>4.0%}"
                 f"  hurt: idle {idle_h['damage_rate']:>4.0%}  "
                 + ("measurable" if not hunt["reasons"] else "UNMEASURABLE")
             )
@@ -653,8 +820,9 @@ def _bars_table(report: dict, classes: list[str]) -> None:
     gate = report.get("gate")
     if gate:
         print(
-            f"hunt gate over {len(gate['classes'])} measured classes: the script finds the "
-            f"player in {gate['script_found']:.0%} of tasks, random in "
+            f"hunt gate over {len(gate['classes'])} measured classes: the navigator finds "
+            f"the player in {gate['navigator_found']:.0%} of tasks, the script in "
+            f"{gate['script_found']:.0%}, random in "
             f"{gate['random_found']:.0%}  " + ("PASSED" if not gate["reasons"] else "FAILED")
         )
         for reason in gate["reasons"]:
@@ -668,7 +836,7 @@ def measure_bars(
     first listed map (``maps`` overrides a class's map, for surveying the
     fallbacks): what a checkpoint of that stage will be measured against.
     The sight probe plays the reference, random and idle; the hunt probe
-    adds the script."""
+    adds the script and the navigator (the gate's hunter)."""
     hunt = "hunt" in probes_up_to(stage)
     maps = maps or {}
 
@@ -677,14 +845,16 @@ def measure_bars(
 
     # Each probe's anchor brain plus the two controls: the sight probe is
     # anchored by the reference (the sight script), the hunt probe by the
-    # hunt script (whose gate also needs the random row, and whose
-    # placement check needs the idle one).
+    # hunt script and the navigator (its gate needs the navigator's edge
+    # over random, and its placement check the idle row).
     work = [
         (name, probe, brain)
         for name in classes
         for probe in probes_up_to(stage)
         for brain in (
-            ("script", "random", "idle") if probe == "hunt" else ("reference", "random", "idle")
+            ("script", "navigator", "random", "idle")
+            if probe == "hunt"
+            else ("reference", "random", "idle")
         )
     ]
     with ProcessPoolExecutor(max_workers=jobs) as pool:
@@ -716,11 +886,13 @@ def measure_bars(
         }
         if hunt:
             script = measured[(name, "hunt", "script")]
+            navigator = measured[(name, "hunt", "navigator")]
             hunt_random = measured[(name, "hunt", "random")]
             hunt_idle = measured[(name, "hunt", "idle")]
             reasons = hunt_row_reasons(script, hunt_idle)
             cell["hunt"] = {
                 "script": script,
+                "navigator": navigator,
                 "random": hunt_random,
                 "idle": hunt_idle,
                 "reasons": reasons,
@@ -736,11 +908,15 @@ def measure_bars(
             return sum(cells[name]["hunt"][brain][field] for name in measured_classes) / count
 
         script_found = mean("script", "found_rate")
+        random_found = mean("random", "found_rate")
         gate = {
             "classes": measured_classes,
+            "navigator_found": mean("navigator", "found_rate"),
             "script_found": script_found,
-            "random_found": mean("random", "found_rate"),
-            "reasons": hunt_gate_reasons(script_found, mean("random", "found_rate")),
+            "random_found": random_found,
+            "reasons": hunt_gate_reasons(
+                mean("navigator", "found_rate"), random_found, script_found
+            ),
         }
     return {
         "version": REPORT_VERSION,
@@ -845,7 +1021,7 @@ def main() -> None:
         if hunt:
             work += [
                 (name, "hunt", brain)
-                for brain in ("script", "random", "idle", "checkpoint", "deaf")
+                for brain in ("script", "navigator", "random", "idle", "checkpoint", "deaf")
             ]
     with ProcessPoolExecutor(max_workers=args.jobs) as pool:
         futures = {
@@ -894,6 +1070,7 @@ def main() -> None:
                         "hunt": {
                             "checkpoint": measured[(name, "hunt", "checkpoint")],
                             "script": measured[(name, "hunt", "script")],
+                            "navigator": measured[(name, "hunt", "navigator")],
                             "random": measured[(name, "hunt", "random")],
                             "idle": measured[(name, "hunt", "idle")],
                             "deaf": measured[(name, "hunt", "deaf")],

@@ -38,6 +38,9 @@ min_distance = 300.0
 max_distance = 1200.0
 timeout_steps = 720
 opponents = ["camper", "camper", "noisy_shooter"]
+# The player hides only where the monster can walk (#78): a walking monster
+# neither steps off a ledge nor opens a door.
+monster_reachable = true
 start_health = [1.0, 1.0]
 armed = false
 

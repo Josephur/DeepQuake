@@ -587,6 +587,12 @@ line.
   (`dqsim_others_take_no_damage`), because QuakeC's damage code gives a hurt
   monster its attacker as an enemy without a `notarget` check — one stray
   shell from a scripted opponent was enough to turn them on the player.
+  A task may also demand that the player start where the driven monster can
+  walk (`monster_reachable`): the walk graph is the player's, and a walking
+  Quake monster neither steps off a ledge (drops deeper than 18 units are
+  refused, and a refused move does not slide) nor opens a door by touch, so
+  the task keeps the starts joined to the monster's own graph point by links
+  that rise or fall at most a step and cross no door.
 - Curriculum: empty rooms, then real maps; single monster, then groups.
 - Checkpoints are ordinary PyTorch files, which load on CUDA or CPU
   regardless of where they were trained. For the client they will be

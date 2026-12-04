@@ -1125,3 +1125,64 @@ def test_passive_others_cannot_be_angry_at_the_player():
     assert all(row["others"] > 0 for row in out["rows"]), "e1m1 always stocks other monsters"
     assert [row["hp"] for row in out["rows"]] == [100.0] * 12
     assert not any(row["kill"] for row in out["rows"])
+
+
+HUNT_WALKABLE = """
+import json
+import numpy as np
+from deepquake import fight_check, monster_env, nav, sim
+
+sim.init()
+graph = nav.NavEnv("e1m1", seed=fight_check.SEED)
+task = fight_check.hunt_task()
+assert task.monster_reachable
+env = monster_env.MonsterEnv(
+    "e1m1", seed=fight_check.SEED, monster="monster_army",
+    opponent=monster_env.PlayerOpponent("camper"),
+    timeout_steps=task.timeout_steps, min_distance=task.min_distance,
+    max_distance=task.max_distance, skills=(fight_check.SKILL,),
+    points=graph.points, path_distance=graph.path_distance, links=graph.links,
+    placement="hidden", others_passive=True, tasks=(task,),
+)
+started = joined = 0
+for seeds in monster_env.make_tasks(env, fight_check.TASK_POOL * 100, fight_check.SEED):
+    if started == 12:
+        break
+    try:
+        env.set_task(*seeds, task=task)
+    except RuntimeError:
+        continue
+    started += 1
+    body = env._monster_entity()
+    own = env._own_point(body.origin)
+    player = int(np.argmin(np.linalg.norm(graph.points - np.array(sim.player().origin), axis=1)))
+    joined += int(own is not None and player in monster_env.walk_routes(
+        graph.points, env.monster_links(body), own))
+navigator = fight_check.run_class("monster_army", "e1m1", "", "navigator", task=task)
+random = fight_check.run_class("monster_army", "e1m1", "", "random", task=task)
+print(json.dumps({
+    "started": started, "joined": joined,
+    "navigator_found": navigator["found_rate"], "navigator_tasks": navigator["usable_tasks"],
+    "random_found": random["found_rate"],
+}))
+"""
+
+
+@pytest.mark.gamedata
+def test_the_hunt_task_can_be_done_where_the_player_hides():
+    """The hunt task hides the player only where the monster can walk, and
+    there a hunter that reads the map finds the player well beyond random
+    (#78, RETRAIN_SPEC Stage 1 "Where the player hides" and its gate).
+
+    On the plan's plain hidden band a walking Quake monster could not reach
+    most hiding players (245 starts drawn on e1m1, 40 walkable): it neither
+    steps off a ledge nor opens a door. With the reach rule every started
+    episode is walkable, and on e1m1 the navigator found 57% of the players
+    against random's 25% (measured 2026-12-03).
+    """
+    require_gamedata()
+    out = run_in_subprocess(HUNT_WALKABLE, timeout=900)
+    assert out["started"] == 12
+    assert out["joined"] == 12, "every started episode must be walkable for the monster"
+    assert out["navigator_tasks"] == 40
+    assert out["navigator_found"] - out["random_found"] >= 0.15

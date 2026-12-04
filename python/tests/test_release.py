@@ -65,10 +65,12 @@ def _write_fight_check(
     idle_damage=0.0,
     found_model=0.9,
     found_script=0.7,
+    found_navigator=0.75,
     found_random=0.2,
     found_deaf=0.5,
     hunt_kill_model=0.8,
     hunt_kill_script=0.7,
+    hunt_kill_navigator=0.6,
 ):
     """A fight-check report for ``run``'s checkpoint with the given numbers.
 
@@ -106,6 +108,7 @@ def _write_fight_check(
                 "found_rate": found_model,
             },
             "script": {**found, "kill_rate": hunt_kill_script, "found_rate": found_script},
+            "navigator": {**found, "kill_rate": hunt_kill_navigator, "found_rate": found_navigator},
             "random": {**found, "kill_rate": 0.1, "found_rate": found_random},
             "idle": {**found, "kill_rate": 0.0, "damage_rate": 0.0, "found_rate": 0.0},
             "deaf": {**found, "kill_rate": 0.5, "found_rate": found_deaf},
@@ -277,17 +280,23 @@ def test_the_idle_control_unmeasures_a_map_the_level_fights_on(tmp_path):
         fight_check.require_passing_report(run / "checkpoint.pt", ["monster_army"])
 
 
-def test_the_hunt_gate_unmeasures_a_probe_the_script_cannot_anchor():
-    """The hunt probe needs a script that finds the hidden player more often
-    than random but not always; either miss is unmeasured, not failed."""
+def test_the_hunt_gate_needs_a_hunter_that_beats_random():
+    """The hunt probe needs proof that its task can be done: a hunter that
+    reads the map (the navigator) must find the hidden player more often than
+    random. And the script the bars name (the bee-line) must not already
+    find the player too often for a model to beat it by H1's margin. Either
+    miss is unmeasured, not failed."""
     from deepquake import fight_check
 
     assert fight_check.HUNT_GATE_SCRIPT_EDGE == 0.15
     assert fight_check.HUNT_GATE_SCRIPT_CEILING == 0.80
-    assert fight_check.hunt_gate_reasons(0.70, 0.20) == []
-    edge = fight_check.hunt_gate_reasons(0.50, 0.40)
-    assert len(edge) == 1 and "does not beat" in edge[0] and "unmeasured" in edge[0]
-    ceiling = fight_check.hunt_gate_reasons(0.85, 0.20)
+    assert fight_check.hunt_gate_reasons(0.70, 0.20, 0.10) == []
+    # The bee-line finding nothing is no objection: it is the bar, not the proof.
+    assert fight_check.hunt_gate_reasons(0.70, 0.20, 0.0) == []
+    edge = fight_check.hunt_gate_reasons(0.50, 0.40, 0.10)
+    assert len(edge) == 1 and "navigator" in edge[0] and "does not beat" in edge[0]
+    assert "unmeasured" in edge[0]
+    ceiling = fight_check.hunt_gate_reasons(0.70, 0.20, 0.85)
     assert len(ceiling) == 1 and "already finds" in ceiling[0] and "unmeasured" in ceiling[0]
 
 
@@ -346,6 +355,7 @@ def _hunt_report(classes, **rates):
 
     rates.setdefault("checkpoint", (0.9, 0.8))
     rates.setdefault("script", (0.7, 0.7))
+    rates.setdefault("navigator", (0.75, 0.5))
     rates.setdefault("random", (0.2, 0.1))
     rates.setdefault("idle", (0.0, 0.0))
     rates.setdefault("deaf", (0.5, 0.5))
@@ -358,7 +368,7 @@ def _hunt_report(classes, **rates):
         },
         "hunt": {
             brain: row(*rates[brain])
-            for brain in ("checkpoint", "script", "random", "idle", "deaf")
+            for brain in ("checkpoint", "script", "navigator", "random", "idle", "deaf")
         },
     }
     return {
@@ -399,9 +409,16 @@ def test_the_hunt_bars_judge_a_model():
     reasons = fight_check.judge_hunt(report, classes)
     assert any(reason.startswith("H5:") for reason in reasons["hunt"])
     # The gate outranks the bars: an unmeasurable probe fails nothing else.
-    report = _hunt_report(classes, script=(0.5, 0.7), random=(0.4, 0.1))
+    report = _hunt_report(classes, navigator=(0.5, 0.5), random=(0.4, 0.1))
     reasons = fight_check.judge_hunt(report, classes)
-    assert list(reasons) == ["hunt"] and "does not beat" in reasons["hunt"][0]
+    assert list(reasons) == ["hunt"] and "navigator" in reasons["hunt"][0]
+    assert "does not beat" in reasons["hunt"][0]
+    # A report made without the navigator cannot show the task can be done.
+    report = _hunt_report(classes)
+    del report["classes"]["monster_dog"]["hunt"]["navigator"]
+    reasons = fight_check.judge_hunt(report, classes)
+    assert list(reasons) == ["monster_dog"]
+    assert "the navigator was not played" in reasons["monster_dog"][0]
     # The idle control applies to the hunt probe too: a level that fights a
     # standing player unmeasures that class, whatever the model's numbers.
     report = _hunt_report(classes, checkpoint=(1.0, 1.0))
@@ -414,12 +431,35 @@ def test_the_hunt_bars_judge_a_model():
         ]
     }
     # The gate is a property of the whole probe, not of one class: a class
-    # where the script finds nothing does not unmeasure itself. The gate is
-    # judged on the aggregate (0.40 against 0.20 here) and passes, and every
-    # bar clears: model 0.75 found, 0.75 killed; deaf 0.50.
+    # where the navigator finds nothing does not unmeasure itself. The gate
+    # is judged on the aggregate (0.375 against 0.20 here) and passes, and
+    # every bar clears: model 0.75 found, 0.75 killed; deaf 0.50.
     report = _hunt_report(classes, checkpoint=(1.0, 0.5), script=(0.8, 0.4), random=(0.2, 0.1))
-    report["classes"]["monster_dog"]["hunt"]["script"]["found_rate"] = 0.0
+    report["classes"]["monster_dog"]["hunt"]["navigator"]["found_rate"] = 0.0
     assert fight_check.judge_hunt(report, classes) == {}
+    # What was measured on e1m1 (#78): the bee-line finds nothing, the
+    # navigator does. The gate passes on the navigator, and the bars are the
+    # bee-line's: with the bee-line at 0, H1 asks 15% and it is H2 (30 over
+    # random) that sets the real bar, 40% here.
+    report = _hunt_report(
+        classes,
+        checkpoint=(0.4, 0.1),
+        script=(0.0, 0.0),
+        navigator=(0.55, 0.35),
+        random=(0.1, 0.025),
+        deaf=(0.1, 0.0),
+    )
+    assert fight_check.judge_hunt(report, classes) == {}
+    report = _hunt_report(
+        classes,
+        checkpoint=(0.2, 0.1),
+        script=(0.0, 0.0),
+        navigator=(0.55, 0.35),
+        random=(0.1, 0.025),
+        deaf=(0.05, 0.0),
+    )
+    reasons = fight_check.judge_hunt(report, classes)
+    assert [reason[:3] for reason in reasons["hunt"]] == ["H2:"]
 
     # A stage-1 report with no hunt rows is unmeasured, per class.
     report = _hunt_report(classes)

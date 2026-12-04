@@ -284,10 +284,10 @@ def make_env(config: dict, seed: int, index: int) -> monster_env.MonsterEnv:
     # The staged reward's approach term walks the map's graph; the graph is
     # a property of the map, so it is explored once and cached for every
     # worker (the same cache the nav trainer and the fight check use).
-    points = path_distance = None
+    points = path_distance = links = None
     if reward == "staged":
         graph = nav.NavEnv(maps[index % len(maps)], seed=seed)
-        points, path_distance = graph.points, graph.path_distance
+        points, path_distance, links = graph.points, graph.path_distance, graph.links
     return monster_env.MonsterEnv(
         maps[index % len(maps)],
         seed=seed * 1000 + index,
@@ -303,6 +303,7 @@ def make_env(config: dict, seed: int, index: int) -> monster_env.MonsterEnv:
         brain="policy",
         points=points,
         path_distance=path_distance,
+        links=links,
         **staged_env_kwargs(config),
     )
 

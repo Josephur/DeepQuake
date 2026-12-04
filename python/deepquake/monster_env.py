@@ -54,6 +54,7 @@ QuakeC cooldown has expired.
 
 from __future__ import annotations
 
+import heapq
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -66,6 +67,16 @@ from . import monster as monster_obs
 
 MONSTER_ACTION_NVEC = (3, 3, 7, 2)
 MONSTER_TURN_DEGREES = combat.TURN_DEGREES
+#: sv_move.c's STEPSIZE: the tallest step a walking monster climbs in one
+#: move, and the deepest it descends. A move that would drop further is
+#: refused ("walked off an edge"), and a refused move does not slide: the
+#: monster stands still. So a monster never leaves the floor it is on.
+MONSTER_STEP = 18.0
+#: How far from its own walk-graph point a monster may stand for that point
+#: to count as its own: the map places monsters by walls and edges, where
+#: the exploring walks left no point nearby (the spec's ``path`` uses the
+#: same 128).
+MONSTER_OWN_POINT_RANGE = 128.0
 MONSTER_SPEED = nav.RUN_SPEED
 DEFAULT_STYLE = (0.5, 0.5, 0.5)
 #: The retrain spec's staged reward terms (part 1-code and the later
@@ -214,7 +225,11 @@ class TaskSpec:
     fraction of its own drawn uniformly from that range at episode start;
     ``[1.0, 1.0]`` leaves it untouched. ``opponents`` names the player
     kinds; one is drawn uniformly per episode. ``classes`` optionally
-    limits the classes the task may be drawn for.
+    limits the classes the task may be drawn for. ``monster_reachable``
+    keeps only the player starts the driven monster can walk to (see
+    :func:`monster_walkable_links`): a monster neither steps off a ledge nor
+    opens a door, so on a map of several floors most hidden spots are beyond
+    it, whatever the brain.
     """
 
     name: str
@@ -227,6 +242,7 @@ class TaskSpec:
     start_health: tuple[float, float] = (1.0, 1.0)
     armed: bool = False
     classes: tuple[str, ...] | None = None
+    monster_reachable: bool = False
 
     def __post_init__(self):
         if not self.name:
@@ -254,6 +270,81 @@ class TaskSpec:
             raise ValueError(
                 f"{self.name}: start_health must be 0 < lo <= hi <= 1, got {self.start_health!r}"
             )
+
+
+def monster_walkable_links(
+    points: np.ndarray,
+    links: set[tuple[int, int]],
+    door_boxes: Sequence[tuple[tuple[float, float, float], tuple[float, float, float]]],
+) -> set[tuple[int, int]]:
+    """The walk graph's links the driven monster can take.
+
+    The walk graph is the player's: its links were walked by a body that
+    steps off ledges and opens doors by touching them. A monster under the
+    hook does neither, a flyer as little as a walker: ``SV_movestep`` refuses
+    a drop deeper than :data:`MONSTER_STEP`, ``door_touch`` answers the
+    player only, and no driven body changes height (the hook's wish is
+    horizontal, as the engine's own ``SV_StepDirection`` is). Keep a link
+    when its ends differ in height by at most a step and the straight way
+    from one to the other, hull and all, crosses no door brush as the level
+    starts. ``door_boxes`` are those doors' bounds then.
+    """
+    walkable: set[tuple[int, int]] = set()
+    for a, b in links:
+        first, second = np.asarray(points[a], dtype=float), np.asarray(points[b], dtype=float)
+        if abs(first[2] - second[2]) > MONSTER_STEP:
+            continue
+        if any(_segment_meets_box(first, second, lo, hi) for lo, hi in door_boxes):
+            continue
+        walkable.add((int(a), int(b)))
+    return walkable
+
+
+def _segment_meets_box(a, b, lo, hi) -> bool:
+    """Whether the straight way from ``a`` to ``b`` (feet on the points)
+    touches the box, grown by a standing hull: 16 aside each way, 24 below
+    and 32 above the feet (defs.qc's VEC_HULL_MIN and VEC_HULL_MAX)."""
+    lower = np.array([lo[0] - 16.0, lo[1] - 16.0, lo[2] - 24.0])
+    upper = np.array([hi[0] + 16.0, hi[1] + 16.0, hi[2] + 32.0])
+    direction = b - a
+    enter, leave = 0.0, 1.0
+    for axis in range(3):
+        if abs(direction[axis]) < 1e-9:
+            if a[axis] < lower[axis] or a[axis] > upper[axis]:
+                return False
+            continue
+        first, second = (
+            (lower[axis] - a[axis]) / direction[axis],
+            (upper[axis] - a[axis]) / direction[axis],
+        )
+        if first > second:
+            first, second = second, first
+        enter, leave = max(enter, first), min(leave, second)
+        if enter > leave:
+            return False
+    return True
+
+
+def walk_routes(
+    points: np.ndarray, links: set[tuple[int, int]], source: int
+) -> dict[int, tuple[float, int]]:
+    """Dijkstra over ``links`` from the graph point ``source``: every point
+    it reaches, with its walking distance and the point before it."""
+    best: dict[int, tuple[float, int]] = {source: (0.0, source)}
+    frontier = [(0.0, source)]
+    neighbours: dict[int, list[int]] = {}
+    for a, b in links:
+        neighbours.setdefault(a, []).append(b)
+    while frontier:
+        distance, node = heapq.heappop(frontier)
+        if distance > best[node][0]:
+            continue
+        for other in neighbours.get(node, ()):
+            reached = distance + float(np.linalg.norm(points[other] - points[node]))
+            if other not in best or reached < best[other][0]:
+                best[other] = (reached, node)
+                heapq.heappush(frontier, (reached, other))
+    return best
 
 
 @dataclass(frozen=True)
@@ -289,6 +380,7 @@ class MonsterEnv:
         brain: str = "policy",
         points: np.ndarray | None = None,
         path_distance: np.ndarray | None = None,
+        links: set[tuple[int, int]] | None = None,
         placement: str = "hidden",
         others_passive: bool = False,
         tasks: Sequence[TaskSpec] | None = None,
@@ -353,10 +445,14 @@ class MonsterEnv:
         # passive-navigation setup, which NavEnv's constructor performs.
         # Callers that make many environments for one map (evaluation)
         # pass ``points`` so the graph is built once, not per env.
+        # The links are the walks between the points (``NavEnv.links``); a
+        # task with ``monster_reachable`` keeps the player's start to the
+        # ones the driven monster can take.
         if points is None:
             built = nav.NavEnv(map_name, seed=seed)
             self.points = built.points
             self.path_distance = built.path_distance
+            self.links = built.links
         else:
             # Callers that pass points must pass the matching path_distance:
             # the staged reward's approach term reads it (part 1-code).
@@ -364,6 +460,7 @@ class MonsterEnv:
                 raise ValueError("points given without path_distance; pass both or neither")
             self.points = np.asarray(points)
             self.path_distance = np.asarray(path_distance)
+            self.links = set(links or ())
         self.hearing = hearing
         self.deaf = deaf
         self.reward_terms = dict(reward_terms or {})
@@ -386,7 +483,14 @@ class MonsterEnv:
                 ),
             )
         )
+        if any(task.monster_reachable for task in self.tasks) and not self.links:
+            raise ValueError(
+                "a task with monster_reachable needs the walk graph's links: pass them, "
+                "or points, path_distance and links together"
+            )
         self._task: TaskSpec = self.tasks[0]
+        #: The walk graph's links the monster can take, built once per map.
+        self._walkable: set[tuple[int, int]] | None = None
         self._opponent_pool: dict[str, _Opponent] = {}
         self.placement = self._task.placement
         self._phi: float | None = None
@@ -559,6 +663,8 @@ class MonsterEnv:
         candidates = np.array(
             [i for i in candidates if not _on_a_plat(i) and not _boxed(i)], dtype=int
         )
+        if self._task.monster_reachable:
+            candidates = self._walkable_candidates(candidates, enemy)
         yaw = float(rng.uniform(0, 360))
         # God during placement only: a candidate over lava must not burn
         # (the burn would poison every later candidate - teleport does not
@@ -569,6 +675,46 @@ class MonsterEnv:
             self._choose_start(candidates, enemy, rng, yaw)
         finally:
             sim.client_command("god")
+
+    def monster_links(self, enemy: sim.Entity) -> set[tuple[int, int]]:
+        """The walk graph's links ``enemy`` can take (:func:`monster_walkable_links`),
+        with the level's doors where they start. The doors do not move
+        between loads of a map, so the set is built once."""
+        if self._walkable is None:
+            doors = [
+                (e.absmin, e.absmax)
+                for e in sim.entities()
+                if e.classname.startswith(("func_door", "func_wall", "func_button"))
+            ]
+            self._walkable = monster_walkable_links(self.points, self.links, doors)
+        return self._walkable
+
+    def _own_point(self, origin) -> int | None:
+        """The walk-graph point the monster stands on: the nearest within
+        :data:`MONSTER_OWN_POINT_RANGE` that is level with it (a point on
+        another floor, however close, is not its own)."""
+        offset = self.points[:, :2] - np.asarray(origin, dtype=float)[:2]
+        aside = np.linalg.norm(offset, axis=1)
+        level = (np.abs(self.points[:, 2] - origin[2]) <= MONSTER_STEP) & (
+            aside <= MONSTER_OWN_POINT_RANGE
+        )
+        if not level.any():
+            return None
+        indices = np.flatnonzero(level)
+        return int(indices[int(np.argmin(aside[indices]))])
+
+    def _walkable_candidates(self, candidates, enemy: sim.Entity) -> np.ndarray:
+        """Keep the player starts the driven monster can walk to
+        (``TaskSpec.monster_reachable``): the graph points joined to the
+        monster's own by the links it can take."""
+        own = self._own_point(enemy.origin)
+        if own is None:
+            raise RuntimeError(
+                f"no walk-graph point within a step of the {enemy.classname}: "
+                "cannot tell where it can walk"
+            )
+        routes = walk_routes(self.points, self.monster_links(enemy), own)
+        return np.array([int(i) for i in candidates if int(i) in routes], dtype=int)
 
     def _choose_start(
         self, candidates, enemy: sim.Entity, rng: np.random.Generator, yaw: float
