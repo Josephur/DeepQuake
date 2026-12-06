@@ -570,3 +570,46 @@ def test_the_navigator_attacks_what_it_sees_and_turns_out_of_a_block(monkeypatch
     assert turns[:12] == [0] * 12
     assert turns[12:15] == [-30] * 3
     assert turns[15:18] == [30] * 3
+
+
+def _player(origin=(0.0, 0.0, 0.0), yaw=0.0) -> sim.PlayerState:
+    return sim.PlayerState(
+        origin=origin,
+        velocity=(0.0, 0.0, 0.0),
+        view_angles=(0.0, yaw, 0.0),
+        health=100.0,
+        on_ground=True,
+        waterlevel=0,
+    )
+
+
+def _fan(reach: float, blocked_column: int | None = None) -> np.ndarray:
+    """A level ray fan whose columns all reach ``reach`` units, except one."""
+    from deepquake import nav
+
+    distances = np.full((len(nav.RAY_PITCHES), nav.RAY_YAWS), reach / nav.RAY_DISTANCE, np.float32)
+    if blocked_column is not None:
+        distances[0, blocked_column] = 0.02  # ~15 units: a wall right at the eye
+    return distances
+
+
+def test_a_level_ray_reaches_a_crate_down_its_bearing():
+    """The camper's blind first shot is level: a crate counts as reachable
+    when the level column along its bearing is not blocked short of it."""
+    from deepquake import nav
+
+    player = _player(yaw=0.0)
+    column = int(round(90.0 / (360.0 / nav.RAY_YAWS)))  # +y is 90 degrees round
+    assert me._level_ray_reaches(player, (0.0, 100.0, 0.0), _fan(768.0))
+    assert not me._level_ray_reaches(player, (0.0, 100.0, 0.0), _fan(768.0, column))
+    # Out of the fan's range, whatever the columns say.
+    assert not me._level_ray_reaches(player, (0.0, nav.RAY_DISTANCE + 50.0, 0.0), _fan(768.0))
+
+
+def test_the_blast_reach_is_the_two_hundred_units_findradius_gathers():
+    """``barrel_explode`` calls ``T_RadiusDamage(self, self, 160, world)``,
+    whose ``findradius`` looks no further than ``damage + 40`` = 200 units
+    (combat.qc:236; PF_findradius measures to the box centre). The
+    ``160 - 0.5 * distance`` formula would fall to zero at 320, but nothing
+    that far is ever gathered, so 320 is not the reach (#78)."""
+    assert 200.0 < me.CRATE_BLAST_REACH < 320.0
