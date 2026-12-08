@@ -77,6 +77,14 @@ MONSTER_STEP = 18.0
 #: the exploring walks left no point nearby (the spec's ``path`` uses the
 #: same 128).
 MONSTER_OWN_POINT_RANGE = 128.0
+#: How far an exploding crate's blast reaches. QuakeC's ``barrel_explode``
+#: calls ``T_RadiusDamage(self, self, 160, world)``, whose ``findradius``
+#: (combat.qc:236) gathers only the entities whose box centre is within
+#: ``damage + 40`` = 200 units of the crate; the ``160 - 0.5 * distance``
+#: formula inside would fall to zero at 320, but nothing that far is ever
+#: looked at. The margin covers the difference between the crate's origin
+#: and its box centre, and between the player's origin and its own.
+CRATE_BLAST_REACH = 200.0 + 24.0
 MONSTER_SPEED = nav.RUN_SPEED
 DEFAULT_STYLE = (0.5, 0.5, 0.5)
 #: The retrain spec's staged reward terms (part 1-code and the later
@@ -298,6 +306,58 @@ def monster_walkable_links(
             continue
         walkable.add((int(a), int(b)))
     return walkable
+
+
+def _level_ray_reaches(player: sim.PlayerState, point, distances) -> bool:
+    """Whether a level ray from the player's eye along ``point``'s bearing
+    gets at least as far as ``point``.
+
+    ``distances`` is a ray fan's distance array, row 0 being the level row
+    (``nav.RAY_PITCHES[0] == 0.0``); the reading is :func:`combat.visible_from`'s,
+    so a crate counts as reachable when the column along its bearing is not
+    blocked short of it.
+    """
+    dx = float(point[0]) - player.origin[0]
+    dy = float(point[1]) - player.origin[1]
+    distance = math.hypot(dx, dy)
+    if distance > nav.RAY_DISTANCE:
+        return False
+    bearing = math.degrees(math.atan2(dy, dx)) % 360.0
+    view = player.view_angles[1] % 360.0
+    column = int(round(((bearing - view) % 360.0) / (360.0 / nav.RAY_YAWS))) % nav.RAY_YAWS
+    return float(distances[0, column]) * nav.RAY_DISTANCE >= distance - 48.0
+
+
+def crate_in_blast_reach(distances=None) -> bool:
+    """Whether an exploding crate could hurt the player where it stands.
+
+    A camper fires its first shot blind and level, the way its start happens
+    to face, and one pellet sets a crate off (``misc_explobox`` takes damage
+    and dies at 20 health). The blast then needs both things QuakeC asks
+    for: the player's box centre within :data:`CRATE_BLAST_REACH` of the
+    crate (``T_RadiusDamage``'s ``findradius``), and ``CanDamage``'s
+    unobstructed line from the crate to the player — which a crate the
+    player can see satisfies. So a crate behind a wall, or out of the
+    blast's reach, is no hazard and no start is refused for it (#78).
+
+    ``distances`` is a ray fan already cast from the player's eye; without
+    one the fan is cast here.
+    """
+    player = sim.player()
+    if distances is None:
+        distances = sim.ray_fan(nav.RAY_PITCHES, nav.RAY_YAWS, nav.RAY_DISTANCE)[0]
+    here = np.asarray(player.origin, dtype=float)
+    for crate in sim.entities():
+        if not crate.classname.startswith("misc_explobox"):
+            continue
+        origin = np.asarray(crate.origin, dtype=float)
+        if float(np.linalg.norm(origin - here)) > CRATE_BLAST_REACH:
+            continue
+        # The box is 64 tall and stands on its origin, so the level ray the
+        # camper fires meets its side; test its foot and its middle.
+        if any(_level_ray_reaches(player, origin + rise, distances) for rise in (0.0, 32.0)):
+            return True
+    return False
 
 
 def _segment_meets_box(a, b, lo, hi) -> bool:
@@ -767,12 +827,17 @@ class MonsterEnv:
                 # episode (an idle monster "killed" the standing player in a
                 # fifth of the hunt tasks there).
                 continue
-            seen = combat.visible_from(
-                sim.player(), enemy, sim.ray_fan(nav.RAY_PITCHES, nav.RAY_YAWS, nav.RAY_DISTANCE)[0]
-            )
+            distances = sim.ray_fan(nav.RAY_PITCHES, nav.RAY_YAWS, nav.RAY_DISTANCE)[0]
+            seen = combat.visible_from(sim.player(), enemy, distances)
             if self.placement == "sight" and not seen:
                 continue
             if self.placement == "hidden" and self.los_broken_required and seen:
+                continue
+            # An exploding crate the camper's blind first shot can set off
+            # would hurt the player for the monster's credit (#78: 100 to 5
+            # health at 129 units from a crate). Only a crate within the
+            # blast's reach and in the shot's sight is a hazard.
+            if crate_in_blast_reach(distances):
                 continue
             # The last check watches one second of fire. Self-firing traps
             # shoot along fixed lines for the whole episode - the beams cross

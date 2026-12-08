@@ -1144,7 +1144,7 @@ env = monster_env.MonsterEnv(
     points=graph.points, path_distance=graph.path_distance, links=graph.links,
     placement="hidden", others_passive=True, tasks=(task,),
 )
-started = joined = 0
+started = joined = crates = 0
 for seeds in monster_env.make_tasks(env, fight_check.TASK_POOL * 100, fight_check.SEED):
     if started == 12:
         break
@@ -1158,10 +1158,11 @@ for seeds in monster_env.make_tasks(env, fight_check.TASK_POOL * 100, fight_chec
     player = int(np.argmin(np.linalg.norm(graph.points - np.array(sim.player().origin), axis=1)))
     joined += int(own is not None and player in monster_env.walk_routes(
         graph.points, env.monster_links(body), own))
+    crates += int(monster_env.crate_in_blast_reach())
 navigator = fight_check.run_class("monster_army", "e1m1", "", "navigator", task=task)
 random = fight_check.run_class("monster_army", "e1m1", "", "random", task=task)
 print(json.dumps({
-    "started": started, "joined": joined,
+    "started": started, "joined": joined, "crates": crates,
     "navigator_found": navigator["found_rate"], "navigator_tasks": navigator["usable_tasks"],
     "random_found": random["found_rate"],
 }))
@@ -1184,5 +1185,9 @@ def test_the_hunt_task_can_be_done_where_the_player_hides():
     out = run_in_subprocess(HUNT_WALKABLE, timeout=900)
     assert out["started"] == 12
     assert out["joined"] == 12, "every started episode must be walkable for the monster"
+    # No explosive crate the camper's blind first shot could set off and
+    # whose blast could reach the player: the blast hurt the player (100 to
+    # 5) for the monster's credit (#78).
+    assert out["crates"] == 0
     assert out["navigator_tasks"] == 40
     assert out["navigator_found"] - out["random_found"] >= 0.15
