@@ -1008,6 +1008,13 @@ changes height. A monster standing on no point of its own makes the episode
 unusable. The flat band, the broken line of sight and every placement check
 of part 0E still apply.
 
+The line of sight is broken by the engine's own report, not by the
+placement's level ray from the player's eyes: a start the monster sees at
+its first thought is refused, in training as in the probe (added
+2026-12-07, #78: the two tests disagreed on one placed Grunt start in four
+on e1m1, so a quarter of that map's "hidden" training episodes began in
+sight).
+
 ### Hearing settings sampled in training
 
 `on_probability = 0.85`, `range_min = 400`, `range_max = 1600`,

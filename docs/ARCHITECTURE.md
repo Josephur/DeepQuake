@@ -593,6 +593,11 @@ line.
   refused, and a refused move does not slide) nor opens a door by touch, so
   the task keeps the starts joined to the monster's own graph point by links
   that rise or fall at most a step and cross no door.
+  A `hidden` task is hidden by the engine's own sight, not by the
+  placement's level ray from the player's eyes: a start the driven monster
+  sees at its first thought is refused and drawn again, in training as in
+  the probe (the two tests disagreed on one placed Grunt start in four on
+  e1m1).
 - Curriculum: empty rooms, then real maps; single monster, then groups.
 - Checkpoints are ordinary PyTorch files, which load on CUDA or CPU
   regardless of where they were trained. For the client they will be

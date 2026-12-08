@@ -360,6 +360,24 @@ def crate_in_blast_reach(distances=None) -> bool:
     return False
 
 
+#: Raised for a hidden start that is not hidden: the monster sees the player
+#: at its first thought.
+PLACEMENT_LEAK = "the placement leaked: the monster sees the player at its first thought"
+
+
+def sees_the_player(hook: sim.HookObservation | None) -> bool:
+    """Whether the engine's own sight report lists the live player.
+
+    The placement's sight test is a level ray from the player's eyes toward
+    the monster (``combat.visible_from``); the engine's is the monster's own,
+    from its eyes. Where they disagree the engine is right, and a start the
+    placement calls hidden is one the monster already sees.
+    """
+    if hook is None:
+        return False
+    return any(seen.flags & sim.FL_CLIENT and seen.health > 0 for seen in hook.visible)
+
+
 def _segment_meets_box(a, b, lo, hi) -> bool:
     """Whether the straight way from ``a`` to ``b`` (feet on the points)
     touches the box, grown by a standing hull: 16 aside each way, 24 below
@@ -935,6 +953,19 @@ class MonsterEnv:
                 sim.step(repeat=2)
             if self._hook_obs is None:
                 raise RuntimeError("the hooked monster never thought during the warm-up")
+            if (
+                self.placement == "hidden"
+                and self.los_broken_required
+                and sees_the_player(self._hook_obs)
+            ):
+                # The placement hid the player by a level ray; the monster's
+                # own eyes find it. An episode that starts in sight is no
+                # hunt, whatever the task says: of the Grunt's placed starts
+                # on its four training maps one in eight began like this (one
+                # in four on e1m1), measured 2026-12-07. The fight check
+                # refuses such a start as a leak (#78); so does the episode,
+                # and the reset draws again.
+                raise RuntimeError(PLACEMENT_LEAK)
         self.opponent.reset()
         return self._monster_observation()
 
@@ -987,10 +1018,11 @@ class MonsterEnv:
     def reset(self) -> np.ndarray:
         # Most draws are unusable on some maps (a monster off the walk
         # graph, a band with no hidden start that is dry, reachable and
-        # clear of traps: one start in five on e4m1 with the stage 1 task),
-        # and a failed reset ends a training run. Two hundred leaves that
-        # all but impossible where a start exists at all, and still gives up
-        # in seconds where none does.
+        # clear of traps: one start in five on e4m1 with the stage 1 task;
+        # a hidden start the monster sees after all), and a failed reset
+        # ends a training run. Two hundred leaves that all but impossible
+        # where a start exists at all, and still gives up in seconds where
+        # none does.
         for _attempt in range(200):
             # The level is loaded first, so the body can be chosen from the
             # classes it stocks: a level without the Enforcer (e1m1) must not
