@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from test_sim import require_gamedata, run_in_subprocess
 
-from deepquake import monster, sim
+from deepquake import monster, monster_env, sim
 
 BASE = 2 * monster.N_RAYS
 
@@ -242,6 +242,20 @@ def test_pace_one_hot():
     # A pace outside the three lights nothing, rather than guessing.
     unknown = monster.MonsterObserver().observe(dataclasses.replace(_hook(), pace=7))
     assert unknown[125:128].tolist() == [0.0, 0.0, 0.0]
+
+
+def test_sees_the_player_is_the_engine_s_own_sight():
+    """A hidden start is hidden by the engine's sight report, the way the
+    fight check reads it: the live player in the hook's visible list, and
+    nothing else (#78)."""
+    assert monster_env.sees_the_player(_hook(visible=(_client(),)))
+    assert monster_env.sees_the_player(_hook(visible=(_monster(), _client())))
+    # A monster is not the player, a dead player is not seen, and no report
+    # at all (the stock brain, or no thought yet) says nothing.
+    assert not monster_env.sees_the_player(_hook(visible=(_monster(),)))
+    assert not monster_env.sees_the_player(_hook(visible=(_client(health=0.0),)))
+    assert not monster_env.sees_the_player(_hook())
+    assert not monster_env.sees_the_player(None)
 
 
 def test_deterministic_for_identical_inputs():
@@ -1085,10 +1099,14 @@ rows = []
 for task_seeds in monster_env.make_tasks(env, fight_check.TASK_POOL * 12, fight_check.SEED):
     if len(rows) == 12:
         break
+    # A start refused as a leak made the others untouchable too, and is then
+    # thrown away: its calls are not an episode's.
+    calls.clear()
     try:
         env.set_task(*task_seeds, task=task)
     except RuntimeError:
         continue
+    made_untouchable = len(calls)
     others = [
         e for e in sim.entities()
         if e.classname.startswith("monster_") and e.index != env.monster_index
@@ -1098,11 +1116,12 @@ for task_seeds in monster_env.make_tasks(env, fight_check.TASK_POOL * 12, fight_
         if result.done:
             break
     rows.append({
+        "made_untouchable": made_untouchable,
         "others": sum(e.health > 0 for e in others),
         "hp": float(sim.player().health),
         "kill": bool(result.success),
     })
-print(json.dumps({"calls": len(calls), "rows": rows}))
+print(json.dumps({"rows": rows}))
 """
 
 
@@ -1121,7 +1140,9 @@ def test_passive_others_cannot_be_angry_at_the_player():
     require_gamedata()
     out = run_in_subprocess(PASSIVE_LEVEL, timeout=900)
     assert len(out["rows"]) == 12
-    assert out["calls"] == 12, "the environment must make the others untouchable every episode"
+    assert [row["made_untouchable"] for row in out["rows"]] == [1] * 12, (
+        "the environment must make the others untouchable in every episode"
+    )
     assert all(row["others"] > 0 for row in out["rows"]), "e1m1 always stocks other monsters"
     assert [row["hp"] for row in out["rows"]] == [100.0] * 12
     assert not any(row["kill"] for row in out["rows"])
@@ -1191,3 +1212,53 @@ def test_the_hunt_task_can_be_done_where_the_player_hides():
     assert out["crates"] == 0
     assert out["navigator_tasks"] == 40
     assert out["navigator_found"] - out["random_found"] >= 0.15
+
+
+HUNT_IS_HIDDEN = """
+import json
+from deepquake import fight_check, monster_env, nav, sim
+
+sim.init()
+graph = nav.NavEnv("e1m1", seed=fight_check.SEED)
+task = fight_check.hunt_task()
+env = monster_env.MonsterEnv(
+    "e1m1", seed=fight_check.SEED, monster="monster_army",
+    opponent=monster_env.PlayerOpponent("camper"),
+    timeout_steps=task.timeout_steps, min_distance=task.min_distance,
+    max_distance=task.max_distance, skills=(fight_check.SKILL,),
+    points=graph.points, path_distance=graph.path_distance, links=graph.links,
+    placement="hidden", others_passive=True, tasks=(task,),
+)
+started = in_sight = refused = 0
+for seeds in monster_env.make_tasks(
+    env, fight_check.EPISODES_HUNT * fight_check.TASK_POOL, fight_check.SEED
+):
+    try:
+        env.set_task(*seeds, task=task)
+    except RuntimeError as exc:
+        refused += int(str(exc) == monster_env.PLACEMENT_LEAK)
+        continue
+    started += 1
+    in_sight += int(fight_check._client_in_sight(env._hook_obs) is not None)
+print(json.dumps({"started": started, "in_sight": in_sight, "refused": refused}))
+"""
+
+
+@pytest.mark.gamedata
+def test_a_hidden_start_the_monster_sees_is_not_started():
+    """A hidden task starts hidden by the engine's own sight, in training as
+    in the probe (#78).
+
+    The placement hides the player by a level ray from the player's eyes; the
+    monster looks with its own. On this fixed list of the Grunt's hunt tasks
+    on e1m1, 35 of the 150 starts that passed the placement were in the
+    monster's sight at its first thought (measured 2026-12-07). The fight
+    check skipped them, so its bars measured hidden tasks only; the training
+    loop started them, so one episode in four on this map taught a sight
+    fight under the hunt task's name. The environment now refuses them.
+    """
+    require_gamedata()
+    out = run_in_subprocess(HUNT_IS_HIDDEN, timeout=900)
+    assert out["refused"] > 0, "this task list has starts the monster sees: the rule must bite"
+    assert out["started"] > 0
+    assert out["in_sight"] == 0
